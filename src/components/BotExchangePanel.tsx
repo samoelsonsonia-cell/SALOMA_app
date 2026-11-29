@@ -253,7 +253,7 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
         <div className="flex items-center gap-2 min-w-0">
           <span className="w-2.5 h-2.5 rounded-sm bg-rose-500 animate-pulse shrink-0" />
           <span className="font-mono-num font-black text-xs text-rose-100 tracking-wide truncate">
-            STOP LOSS: -2% | ACTIVE
+            STOP LOSS -2% ACTIVE
           </span>
         </div>
         <span className="font-mono-num text-[10px] font-bold text-rose-200 shrink-0">
@@ -276,21 +276,21 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
         <div className="p-3 rounded-2xl bg-[#150D2E] border border-emerald-500/40 space-y-2">
           <div className="flex items-center justify-between gap-2">
             <span className="font-black text-[11px] text-emerald-300">
-              ARBITRAGE A (-3% · 3H) → B (+2% · 5H) · AUTO SCAN 100%
+              ARBITRAGE A (-3% NOW) → B (+2% NOW) · CYCLE ALLER-RETOUR
             </span>
             <span className="font-mono-num font-black text-[11px] px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/50 text-emerald-300">
-              Loop #{arbitrageState.loopCount}
+              Cycle #{arbitrageState.loopCount}
             </span>
           </div>
           <div className="grid grid-cols-3 gap-1.5 text-[10px]">
             <div className="p-2 rounded-xl bg-[#100926] border border-purple-500/30">
-              <span className="text-purple-300 block">Coin A (-3% · 3H)</span>
+              <span className="text-purple-300 block">Coin A (-3% NOW)</span>
               <span className="font-mono-num font-black text-white text-xs">
                 {arbitrageState.coinA ? `${arbitrageState.coinA.symbol}` : 'Auto scan'}
               </span>
             </div>
             <div className="p-2 rounded-xl bg-[#100926] border border-purple-500/30">
-              <span className="text-purple-300 block">Coin B (+2% · 5H)</span>
+              <span className="text-purple-300 block">Coin B (+2% NOW)</span>
               <span className="font-mono-num font-black text-emerald-300 text-xs">
                 {arbitrageState.coinB ? `${arbitrageState.coinB.symbol}` : 'Auto scan'}
               </span>
@@ -300,7 +300,7 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
               <span className="font-mono-num font-black text-amber-300 text-xs">
                 {arbitrageState.spreadNetPct > 0
                   ? `+${arbitrageState.spreadNetPct.toFixed(2)}%`
-                  : '> 1.00%'}
+                  : 'Spot 0.10%'}
               </span>
             </div>
           </div>
@@ -309,7 +309,7 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
             <span className="font-mono-num text-[9px] text-emerald-300 shrink-0">Max 0.30%</span>
           </div>
           <p className="text-[10px] text-purple-200/90">
-            Fenêtres 3H (A) / 5H (B) · Répète la boucle A→B sans sortir tant que marché stable · Sortie uniquement si turbulence ou SL -2%.
+            Entrée immédiate sans fenêtre fixe · Cycle Aller-Retour : Buy A → Spot B → USDT → Répéter · Stop Loss -2% fixe + Signal BAD uniquement.
           </p>
 
           {/* LIVE ARBITRAGE LOGS */}
@@ -874,7 +874,7 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
                           />
                         </div>
                         <div className="flex items-center justify-between text-[9px] font-mono-num text-purple-300">
-                          <span>Cible {entryDropPct}% (3H)</span>
+                          <span>Cible {entryDropPct}% NOW</span>
                           <span>${formatCoinPrice(opp.coinA.price)}</span>
                         </div>
                       </div>
@@ -917,7 +917,7 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
                           />
                         </div>
                         <div className="flex items-center justify-between text-[9px] font-mono-num text-purple-300">
-                          <span>Cible +{exitGainPct}% (5H)</span>
+                          <span>Cible +{exitGainPct}% NOW</span>
                           <span>${formatCoinPrice(opp.coinB.price)}</span>
                         </div>
                       </div>

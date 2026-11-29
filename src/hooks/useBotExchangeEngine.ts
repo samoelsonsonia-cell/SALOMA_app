@@ -683,16 +683,18 @@ export function useBotExchangeEngine(params: {
         }
         const nextStatus =
           res.statusLabel ||
-          `Scanning ${res.scannedCount || pairs.length || 381} pairs | A: -3% in 3H | B: +2% in 5H | Min 1$`;
+          `Scanning ${res.scannedCount || pairs.length || 381} pairs | A: -3% NOW | B: +2% NOW | Min 1$ | STOP LOSS -2% ACTIVE`;
         setStatusLabel(nextStatus);
         const logText = res.liveLog || nextStatus;
         const logLevel: BotExchangeLiveLogItem['level'] =
           /stop loss/i.test(logText)
             ? 'sl'
-            : /turbulent|bad signal|exit|rejected/i.test(logText)
+            : /signal bad|turbulent|bad signal|rejected/i.test(logText)
             ? 'warn'
-            : /found|loop #|repeating|profit secured/i.test(logText)
+            : /criteria full|entering now|cycle #|aller-retour|found|loop #|repeating|profit secured/i.test(logText)
             ? 'success'
+            : /exit|back to usdt/i.test(logText)
+            ? 'warn'
             : 'info';
         appendLiveLog(logText, logLevel);
         if (res.rejectionLog) {
@@ -891,10 +893,10 @@ export function useBotExchangeEngine(params: {
       setEnabled(true);
       setMood('WATCHING');
       const totalCount = pairs.length || scannedPairsCount || 381;
-      const startMsg = `Scanning ${totalCount} pairs | A: -3% in 3H | B: +2% in 5H | Min 1$`;
+      const startMsg = `Scanning ${totalCount} pairs | A: -3% NOW | B: +2% NOW | Min 1$ | STOP LOSS -2% ACTIVE`;
       setStatusLabel(startMsg);
       appendLiveLog(startMsg, 'info');
-      onNotify?.(`Arbitrage A→B démarré (${totalCount}/${totalCount} paires · 3H/5H · Min 1$)`);
+      onNotify?.(`Arbitrage A→B démarré (${totalCount}/${totalCount} paires · -3% / +2% NOW · Min 1$)`);
       return;
     }
 
