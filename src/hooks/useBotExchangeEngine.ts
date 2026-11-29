@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { apiRequest } from '../lib/appwrite.ts';
+import { apiRequest, checkSalomaAuthAndBybit } from '../lib/appwrite.ts';
 import type { BotExchangeAvatarMood } from '../components/BotExchangeAvatarScene.tsx';
 
 const USD_TO_MGA = 4750;
@@ -254,9 +254,10 @@ export function useBotExchangeEngine(params: {
 
   const fetchBalanceAndPairs = useCallback(async () => {
     if (!sessionToken) return;
-    setPairsLoading(prev => pairs.length === 0 ? true : prev);
+    setPairsLoading(prev => (pairs.length === 0 ? true : prev));
     try {
-      const [balRes, pairsRes] = await Promise.all([
+      const [authCheck, balRes, pairsRes] = await Promise.all([
+        checkSalomaAuthAndBybit(sessionToken).catch(() => null),
         apiRequest<{
           ok: boolean;
           connected: boolean;
@@ -276,6 +277,11 @@ export function useBotExchangeEngine(params: {
         setBybitUsdtBalance(Number(balRes.usdtBalance) || 0);
         setBybitCapitalAr(Number(balRes.capitalAr) || 0);
         setBybitError(balRes.error || null);
+      } else if (authCheck) {
+        setBybitConnected(Boolean(authCheck.bybitConnected));
+        setBybitUsdtBalance(Number(authCheck.usdtBalance) || 0);
+        setBybitCapitalAr(Number(authCheck.capitalAr) || 0);
+        setBybitError(authCheck.bybitConnected ? null : authCheck.bybitError || null);
       }
       if (pairsRes && Array.isArray(pairsRes.pairs)) {
         setPairs(pairsRes.pairs);

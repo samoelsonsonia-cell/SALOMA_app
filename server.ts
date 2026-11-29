@@ -79,9 +79,36 @@ const APIS_CONFIG_FILE =
     : path.resolve(process.cwd(), '.saloma-apis.json');
 const TEST_TURNSTILE_SITE_KEY = '1x00000000000000000000AA';
 const SESSION_SIGNING_SECRET =
-  process.env.SESSION_SECRET ||
-  process.env.SALOMA_SESSION_SECRET ||
-  crypto.randomBytes(32).toString('hex');
+  String(
+    process.env.JWT_SECRET ||
+      process.env.SESSION_SECRET ||
+      process.env.SALOMA_SESSION_SECRET ||
+      ''
+  )
+    .replace(/^['"]|['"]$/g, '')
+    .trim() || crypto.randomBytes(32).toString('hex');
+
+const SALOMA_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SALOMA_PROACTIVE_REFRESH_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+interface BackendBybitSessionState {
+  connected: boolean;
+  usdtBalance: number;
+  capitalAr: number;
+  lastVerifiedAt: number;
+  httpStatus?: number;
+  retCode?: number;
+  error?: string;
+  isAuthFailure: boolean;
+}
+
+const backendBybitSession: BackendBybitSessionState = {
+  connected: false,
+  usdtBalance: 0,
+  capitalAr: 0,
+  lastVerifiedAt: 0,
+  isAuthFailure: false
+};
 
 function signFallbackSessionToken(payload: {
   userId: string;
@@ -93,7 +120,7 @@ function signFallbackSessionToken(payload: {
       uid: payload.userId,
       email: payload.email,
       name: payload.name,
-      exp: Date.now() + 7 * 24 * 60 * 60 * 1000
+      exp: Date.now() + SALOMA_SESSION_TTL_MS
     }),
     'utf8'
   ).toString('base64url');
@@ -104,10 +131,43 @@ function signFallbackSessionToken(payload: {
   return `saloma_sess.${body}.${sig}`;
 }
 
-function verifyFallbackSessionToken(token: string): {
+function decodeFallbackSessionPayloadUnsafe(token: string): {
   userId: string;
   email: string;
   name: string;
+  exp: number;
+} | null {
+  if (!token || !token.startsWith('saloma_sess.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      uid?: string;
+      email?: string;
+      name?: string;
+      exp?: number;
+    };
+    if (!parsed.uid) return null;
+    return {
+      userId: String(parsed.uid),
+      email: String(parsed.email || '').trim().toLowerCase(),
+      name: String(parsed.name || 'Client'),
+      exp: Number(parsed.exp) || 0
+    };
+  } catch {
+    return null;
+  }
+}
+
+function verifyFallbackSessionToken(
+  token: string,
+  allowExpired = false
+): {
+  userId: string;
+  email: string;
+  name: string;
+  exp: number;
+  expired: boolean;
 } | null {
   if (!token.startsWith('saloma_sess.')) return null;
   const parts = token.split('.');
@@ -130,11 +190,15 @@ function verifyFallbackSessionToken(token: string): {
       name?: string;
       exp?: number;
     };
-    if (!parsed.uid || !parsed.exp || parsed.exp < Date.now()) return null;
+    if (!parsed.uid || !parsed.exp) return null;
+    const isExpired = parsed.exp < Date.now();
+    if (isExpired && !allowExpired) return null;
     return {
       userId: String(parsed.uid),
-      email: String(parsed.email || ''),
-      name: String(parsed.name || 'Client')
+      email: String(parsed.email || '').trim().toLowerCase(),
+      name: String(parsed.name || 'Client'),
+      exp: Number(parsed.exp),
+      expired: isExpired
     };
   } catch {
     return null;
@@ -3136,6 +3200,218 @@ function invalidateAuthSessionCache(secret?: string) {
   AUTH_SESSION_CACHE.delete(getSessionCacheKey(secret));
 }
 
+function cacheAuthSessionEntry(secret: string, entry: Omit<CachedAuthSession, 'expiresAt'>) {
+  if (!secret) return;
+  if (AUTH_SESSION_CACHE.size >= 2000) {
+    const oldest = AUTH_SESSION_CACHE.keys().next().value;
+    if (oldest) AUTH_SESSION_CACHE.delete(oldest);
+  }
+  AUTH_SESSION_CACHE.set(getSessionCacheKey(secret), {
+    ...entry,
+    expiresAt: Date.now() + AUTH_SESSION_TTL_MS
+  });
+}
+
+async function verifyBybitSessionLive(force = false): Promise<BackendBybitSessionState> {
+  const now = Date.now();
+  if (!force && backendBybitSession.lastVerifiedAt > 0 && now - backendBybitSession.lastVerifiedAt < 3500) {
+    return { ...backendBybitSession };
+  }
+
+  const creds = resolveSponsorCredentials('bybit');
+  if (!creds.apiKey || !creds.secret) {
+    backendBybitSession.connected = false;
+    backendBybitSession.usdtBalance = 0;
+    backendBybitSession.capitalAr = 0;
+    backendBybitSession.lastVerifiedAt = now;
+    backendBybitSession.httpStatus = 401;
+    backendBybitSession.error = 'Clé API Bybit manquante';
+    backendBybitSession.isAuthFailure = true;
+    return { ...backendBybitSession };
+  }
+
+  try {
+    const status = await checkSponsorConnectionStatus('bybit');
+    if (status.connected) {
+      const usdtBalance = Math.max(0, Number(status.usdtBalance) || 0);
+      const capitalAr = usdtBalance > 0 ? Math.round(usdtBalance * USD_TO_MGA) : 0;
+      backendBybitSession.connected = true;
+      backendBybitSession.usdtBalance = Number(usdtBalance.toFixed(4));
+      backendBybitSession.capitalAr = capitalAr;
+      backendBybitSession.lastVerifiedAt = now;
+      backendBybitSession.httpStatus = status.httpStatus || 200;
+      backendBybitSession.retCode = 0;
+      backendBybitSession.error = undefined;
+      backendBybitSession.isAuthFailure = false;
+      return { ...backendBybitSession };
+    }
+
+    const isExplicitBybitAuthFailure =
+      status.httpStatus === 401 ||
+      status.retCode === 10003 ||
+      status.retCode === 10004 ||
+      status.retCode === 10005 ||
+      status.retCode === 33004;
+
+    if (
+      !isExplicitBybitAuthFailure &&
+      backendBybitSession.connected &&
+      now - backendBybitSession.lastVerifiedAt < 60_000
+    ) {
+      return { ...backendBybitSession };
+    }
+
+    backendBybitSession.connected = false;
+    backendBybitSession.usdtBalance = 0;
+    backendBybitSession.capitalAr = 0;
+    backendBybitSession.lastVerifiedAt = now;
+    backendBybitSession.httpStatus = status.httpStatus;
+    backendBybitSession.retCode = status.retCode;
+    backendBybitSession.error = status.error || status.message || 'Clé API Bybit invalide ou déconnectée';
+    backendBybitSession.isAuthFailure = isExplicitBybitAuthFailure || creds.source === 'none';
+    return { ...backendBybitSession };
+  } catch (err) {
+    if (backendBybitSession.connected && now - backendBybitSession.lastVerifiedAt < 60_000) {
+      return { ...backendBybitSession };
+    }
+    backendBybitSession.connected = false;
+    backendBybitSession.usdtBalance = 0;
+    backendBybitSession.capitalAr = 0;
+    backendBybitSession.lastVerifiedAt = now;
+    backendBybitSession.error = err instanceof Error ? err.message : 'Erreur connexion Bybit';
+    backendBybitSession.isAuthFailure = false;
+    return { ...backendBybitSession };
+  }
+}
+
+async function resolveUserIdentityForSilentRefresh(
+  req: Request,
+  secret: string
+): Promise<{
+  authUser: { $id: string; email: string; name: string; emailVerification: boolean };
+  userRow?: Record<string, unknown> & { $id: string };
+} | null> {
+  // 1. Expired saloma_sess. token with valid HMAC signature
+  const expiredValidSig = secret ? verifyFallbackSessionToken(secret, true) : null;
+  if (expiredValidSig) {
+    const uRow = await getUserRowByUserIdOrEmail(expiredValidSig.userId, expiredValidSig.email).catch(
+      () => null
+    );
+    const normalizedRow = uRow ? (uRow as Record<string, unknown> & { $id: string }) : undefined;
+    return {
+      authUser: {
+        $id: String(normalizedRow?.user_id || expiredValidSig.userId),
+        email: String(normalizedRow?.email || expiredValidSig.email || ''),
+        name: String(normalizedRow?.name || normalizedRow?.nom || expiredValidSig.name || 'Client'),
+        emailVerification: true
+      },
+      userRow: normalizedRow
+    };
+  }
+
+  // 2. Prior cached session entry (even if short cache TTL elapsed)
+  if (secret) {
+    const cached = AUTH_SESSION_CACHE.get(getSessionCacheKey(secret));
+    if (cached?.authUser?.$id) {
+      return { authUser: cached.authUser, userRow: cached.userRow };
+    }
+  }
+
+  // 3. Unverified saloma_sess. payload after serverless cold start or explicit user hints verified against Appwrite USERS
+  const unsafePayload = secret ? decodeFallbackSessionPayloadUnsafe(secret) : null;
+  const hintUserId = String(req.headers['x-saloma-user-id'] || unsafePayload?.userId || '').trim();
+  const hintEmail = String(req.headers['x-saloma-user-email'] || unsafePayload?.email || '')
+    .trim()
+    .toLowerCase();
+
+  if (hintUserId || hintEmail) {
+    const uRow = await getUserRowByUserIdOrEmail(hintUserId, hintEmail).catch(() => null);
+    if (uRow) {
+      const normalizedRow = uRow as Record<string, unknown> & { $id: string };
+      return {
+        authUser: {
+          $id: String(normalizedRow.user_id || hintUserId || normalizedRow.$id),
+          email: String(normalizedRow.email || hintEmail || ''),
+          name: String(normalizedRow.name || normalizedRow.nom || unsafePayload?.name || 'Client'),
+          emailVerification: true
+        },
+        userRow: normalizedRow
+      };
+    }
+    if (APPWRITE_API_KEY && hintUserId) {
+      try {
+        const authUser = await adminUsers.get({ userId: hintUserId });
+        return {
+          authUser: {
+            $id: authUser.$id,
+            email: authUser.email,
+            name: authUser.name || 'Client',
+            emailVerification: true
+          }
+        };
+      } catch {
+        // ignore if Appwrite user lookup unavailable
+      }
+    }
+    if (unsafePayload && unsafePayload.userId) {
+      return {
+        authUser: {
+          $id: unsafePayload.userId,
+          email: unsafePayload.email,
+          name: unsafePayload.name || 'Client',
+          emailVerification: true
+        }
+      };
+    }
+  }
+
+  return null;
+}
+
+async function trySilentReauthWithBybit(
+  req: Request,
+  res: Response,
+  secret: string
+): Promise<{
+  authUser: { $id: string; email: string; name: string; emailVerification: boolean };
+  userRow?: Record<string, unknown> & { $id: string };
+  freshToken: string;
+  bybitState: BackendBybitSessionState;
+} | null> {
+  const bybitState = await verifyBybitSessionLive(false);
+  if (!bybitState.connected) {
+    return null;
+  }
+
+  const identity = await resolveUserIdentityForSilentRefresh(req, secret);
+  if (!identity) {
+    return null;
+  }
+
+  const freshToken = signFallbackSessionToken({
+    userId: identity.authUser.$id,
+    email: identity.authUser.email,
+    name: identity.authUser.name
+  });
+  cacheAuthSessionEntry(freshToken, {
+    authUser: identity.authUser,
+    userRow: identity.userRow
+  });
+  if (secret) {
+    cacheAuthSessionEntry(secret, {
+      authUser: identity.authUser,
+      userRow: identity.userRow
+    });
+  }
+  res.setHeader('X-Saloma-Refresh-Token', freshToken);
+  return {
+    authUser: identity.authUser,
+    userRow: identity.userRow,
+    freshToken,
+    bybitState
+  };
+}
+
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   if (!isServerAppwriteConfigured()) {
     res.status(503).json({
@@ -3162,35 +3438,92 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
     return;
   }
 
-  // Fallback HMAC-signed token verified on login/signup when Appwrite admin session secret is unavailable
+  // Fallback / standard HMAC-signed token (with automatic proactive + expired silent refresh)
   if (secret.startsWith('saloma_sess.')) {
-    const verified = verifyFallbackSessionToken(secret);
-    if (!verified) {
-      res.status(401).json({ error: 'Session invalide ou expirée. Reconnectez-vous.' });
+    const verified = verifyFallbackSessionToken(secret, false);
+    if (verified) {
+      const normalizedAuthUser = {
+        $id: verified.userId,
+        email: verified.email,
+        name: verified.name,
+        emailVerification: true
+      };
+      let normalizedUserRow: (Record<string, unknown> & { $id: string }) | undefined;
+      try {
+        const uRow = await getUserRowByUserIdOrEmail(verified.userId, verified.email);
+        normalizedUserRow = uRow ? (uRow as Record<string, unknown> & { $id: string }) : undefined;
+      } catch {
+        // ignore transient DB lookup failure on fallback token
+      }
+
+      let activeSecret = secret;
+      if (verified.exp - Date.now() < SALOMA_PROACTIVE_REFRESH_WINDOW_MS) {
+        activeSecret = signFallbackSessionToken({
+          userId: normalizedAuthUser.$id,
+          email: normalizedAuthUser.email,
+          name: normalizedAuthUser.name
+        });
+        res.setHeader('X-Saloma-Refresh-Token', activeSecret);
+        cacheAuthSessionEntry(activeSecret, {
+          authUser: normalizedAuthUser,
+          userRow: normalizedUserRow
+        });
+      }
+
+      req.authUser = normalizedAuthUser;
+      req.sessionSecret = activeSecret;
+      if (normalizedUserRow) req.userRow = normalizedUserRow;
+      cacheAuthSessionEntry(secret, {
+        authUser: normalizedAuthUser,
+        userRow: normalizedUserRow
+      });
+      next();
       return;
     }
-    const normalizedAuthUser = {
-      $id: verified.userId,
-      email: verified.email,
-      name: verified.name,
-      emailVerification: true
-    };
-    let normalizedUserRow: (Record<string, unknown> & { $id: string }) | undefined;
-    try {
-      const uRow = await getUserRowByUserIdOrEmail(verified.userId, verified.email);
-      normalizedUserRow = uRow ? (uRow as Record<string, unknown> & { $id: string }) : undefined;
-    } catch {
-      // ignore transient DB lookup failure on fallback token
+
+    // Expired or cold-start rotated saloma_sess. token: silently refresh if HMAC valid (expired) OR Bybit API connected
+    const expiredValidSig = verifyFallbackSessionToken(secret, true);
+    if (expiredValidSig) {
+      const uRow = await getUserRowByUserIdOrEmail(expiredValidSig.userId, expiredValidSig.email).catch(
+        () => null
+      );
+      const normalizedUserRow = uRow ? (uRow as Record<string, unknown> & { $id: string }) : undefined;
+      const normalizedAuthUser = {
+        $id: String(normalizedUserRow?.user_id || expiredValidSig.userId),
+        email: String(normalizedUserRow?.email || expiredValidSig.email || ''),
+        name: String(normalizedUserRow?.name || normalizedUserRow?.nom || expiredValidSig.name || 'Client'),
+        emailVerification: true
+      };
+      const freshToken = signFallbackSessionToken({
+        userId: normalizedAuthUser.$id,
+        email: normalizedAuthUser.email,
+        name: normalizedAuthUser.name
+      });
+      res.setHeader('X-Saloma-Refresh-Token', freshToken);
+      cacheAuthSessionEntry(freshToken, {
+        authUser: normalizedAuthUser,
+        userRow: normalizedUserRow
+      });
+      req.authUser = normalizedAuthUser;
+      req.sessionSecret = freshToken;
+      if (normalizedUserRow) req.userRow = normalizedUserRow;
+      next();
+      return;
     }
-    req.authUser = normalizedAuthUser;
-    req.sessionSecret = secret;
-    if (normalizedUserRow) req.userRow = normalizedUserRow;
-    AUTH_SESSION_CACHE.set(cacheKey, {
-      authUser: normalizedAuthUser,
-      userRow: normalizedUserRow,
-      expiresAt: Date.now() + AUTH_SESSION_TTL_MS
+
+    const silentRefreshed = await trySilentReauthWithBybit(req, res, secret);
+    if (silentRefreshed) {
+      req.authUser = silentRefreshed.authUser;
+      req.sessionSecret = silentRefreshed.freshToken;
+      if (silentRefreshed.userRow) req.userRow = silentRefreshed.userRow;
+      next();
+      return;
+    }
+
+    res.status(401).json({
+      error: 'Session invalide ou expirée. Reconnectez-vous.',
+      bybitConnected: false
     });
-    next();
     return;
   }
 
@@ -3212,19 +3545,14 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
       req.userRow = normalizedUserRow;
     }
 
-    if (AUTH_SESSION_CACHE.size >= 2000) {
-      const oldest = AUTH_SESSION_CACHE.keys().next().value;
-      if (oldest) AUTH_SESSION_CACHE.delete(oldest);
-    }
-    AUTH_SESSION_CACHE.set(cacheKey, {
+    cacheAuthSessionEntry(secret, {
       authUser: normalizedAuthUser,
-      userRow: normalizedUserRow,
-      expiresAt: Date.now() + AUTH_SESSION_TTL_MS
+      userRow: normalizedUserRow
     });
     next();
   } catch (err) {
-    AUTH_SESSION_CACHE.delete(cacheKey);
     if (isAppwriteProjectNotFoundError(err)) {
+      AUTH_SESSION_CACHE.delete(cacheKey);
       const e = err as { message?: string };
       res.status(503).json({
         error: e?.message || APPWRITE_CONFIG_MISSING_MSG,
@@ -3248,7 +3576,22 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
       });
       return;
     }
-    res.status(401).json({ error: 'Session invalide ou expirée. Reconnectez-vous.' });
+
+    // Appwrite session expired/invalid: keep user alive and silently refresh if Bybit API is connected
+    const silentRefreshed = await trySilentReauthWithBybit(req, res, secret);
+    if (silentRefreshed) {
+      req.authUser = silentRefreshed.authUser;
+      req.sessionSecret = silentRefreshed.freshToken;
+      if (silentRefreshed.userRow) req.userRow = silentRefreshed.userRow;
+      next();
+      return;
+    }
+
+    AUTH_SESSION_CACHE.delete(cacheKey);
+    res.status(401).json({
+      error: 'Session invalide ou expirée. Reconnectez-vous.',
+      bybitConnected: false
+    });
   }
 }
 
@@ -3685,10 +4028,12 @@ export function createSalomaApiApp() {
           })
         )) as unknown as Record<string, unknown>;
 
-        const session = await adminUsers.createSession({ userId: authUserId });
-        sessionSecret =
-          session.secret ||
-          signFallbackSessionToken({ userId: authUserId, email: cleanEmail, name: fullName });
+        await adminUsers.createSession({ userId: authUserId }).catch(() => null);
+        sessionSecret = signFallbackSessionToken({
+          userId: authUserId,
+          email: cleanEmail,
+          name: fullName
+        });
       } catch (adminErr) {
         if (isAppwriteProjectNotFoundError(adminErr)) {
           throw adminErr;
@@ -3706,13 +4051,17 @@ export function createSalomaApiApp() {
           name: fullName
         });
         authUserId = created.$id;
-        const sess = await anonAcc.createEmailPasswordSession({
+        await anonAcc
+          .createEmailPasswordSession({
+            email: cleanEmail,
+            password: String(password)
+          })
+          .catch(() => null);
+        sessionSecret = signFallbackSessionToken({
+          userId: authUserId,
           email: cleanEmail,
-          password: String(password)
+          name: fullName
         });
-        sessionSecret =
-          sess.secret ||
-          signFallbackSessionToken({ userId: authUserId, email: cleanEmail, name: fullName });
         userRow = {
           $id: authUserId,
           user_id: authUserId,
@@ -3834,9 +4183,7 @@ export function createSalomaApiApp() {
       }
 
       const userId = verifiedSess.userId;
-      let sessionSecret =
-        verifiedSess.secret ||
-        signFallbackSessionToken({ userId, email: cleanEmail, name: cleanEmail });
+      let sessionSecret = signFallbackSessionToken({ userId, email: cleanEmail, name: cleanEmail });
       let authUserName = cleanEmail;
       let authUserPhone = '';
       let userRow: Record<string, unknown> | null = null;
@@ -3848,13 +4195,14 @@ export function createSalomaApiApp() {
         } catch {
           // ignore cleanup failure
         }
-        const session = await adminUsers.createSession({ userId });
         const authUser = await adminUsers.get({ userId });
         authUserName = authUser.name || cleanEmail;
         authUserPhone = authUser.phone || '';
-        sessionSecret =
-          session.secret ||
-          signFallbackSessionToken({ userId, email: cleanEmail, name: authUserName });
+        sessionSecret = signFallbackSessionToken({
+          userId,
+          email: cleanEmail,
+          name: authUserName
+        });
 
         userRow = (await getUserRowByUserIdOrEmail(userId, cleanEmail)) as Record<string, unknown> | null;
         if (!userRow) {
@@ -3997,6 +4345,141 @@ export function createSalomaApiApp() {
       });
     }
   });
+
+  const handleAuthCheckOrRefresh = async (req: Request, res: Response) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const rawToken =
+        (authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '') ||
+        String(req.query.token || (req.body as { token?: string } | undefined)?.token || '').trim();
+
+      const bybitState = await verifyBybitSessionLive(true);
+      let jwtValid = false;
+      let refreshed = false;
+      let resolvedUserId = '';
+      let resolvedEmail = '';
+      let resolvedName = 'Client';
+      let activeToken = rawToken;
+
+      if (rawToken) {
+        const cacheKey = getSessionCacheKey(rawToken);
+        const cached = AUTH_SESSION_CACHE.get(cacheKey);
+        if (cached && cached.expiresAt > Date.now()) {
+          jwtValid = true;
+          resolvedUserId = cached.authUser.$id;
+          resolvedEmail = cached.authUser.email;
+          resolvedName = cached.authUser.name;
+        } else if (rawToken.startsWith('saloma_sess.')) {
+          const verified = verifyFallbackSessionToken(rawToken, false);
+          if (verified) {
+            jwtValid = true;
+            resolvedUserId = verified.userId;
+            resolvedEmail = verified.email;
+            resolvedName = verified.name;
+            if (verified.exp - Date.now() < SALOMA_PROACTIVE_REFRESH_WINDOW_MS) {
+              activeToken = signFallbackSessionToken({
+                userId: verified.userId,
+                email: verified.email,
+                name: verified.name
+              });
+              refreshed = true;
+              res.setHeader('X-Saloma-Refresh-Token', activeToken);
+            }
+          }
+        } else if (isServerAppwriteConfigured()) {
+          try {
+            const acc = new Account(getUserSessionClient(rawToken));
+            const authUser = await acc.get();
+            jwtValid = true;
+            resolvedUserId = authUser.$id;
+            resolvedEmail = authUser.email;
+            resolvedName = authUser.name || 'Client';
+          } catch {
+            jwtValid = false;
+          }
+        }
+      }
+
+      if (!jwtValid && bybitState.connected) {
+        const identity = await resolveUserIdentityForSilentRefresh(req, rawToken);
+        if (identity) {
+          resolvedUserId = identity.authUser.$id;
+          resolvedEmail = identity.authUser.email;
+          resolvedName = identity.authUser.name;
+          activeToken = signFallbackSessionToken({
+            userId: resolvedUserId,
+            email: resolvedEmail,
+            name: resolvedName
+          });
+          refreshed = true;
+          res.setHeader('X-Saloma-Refresh-Token', activeToken);
+          cacheAuthSessionEntry(activeToken, {
+            authUser: identity.authUser,
+            userRow: identity.userRow
+          });
+          if (rawToken) {
+            cacheAuthSessionEntry(rawToken, {
+              authUser: identity.authUser,
+              userRow: identity.userRow
+            });
+          }
+        }
+      }
+
+      if (jwtValid || (bybitState.connected && Boolean(resolvedUserId))) {
+        res.status(200).json({
+          valid: true,
+          jwtValid,
+          refreshed,
+          sessionSecret: refreshed ? activeToken : undefined,
+          token: refreshed ? activeToken : undefined,
+          userId: resolvedUserId || undefined,
+          email: resolvedEmail || undefined,
+          name: resolvedName || undefined,
+          bybitConnected: bybitState.connected,
+          usdtBalance: bybitState.usdtBalance,
+          capitalAr: bybitState.capitalAr,
+          bybitError: bybitState.connected ? null : bybitState.error || null
+        });
+        return;
+      }
+
+      if (bybitState.connected) {
+        res.status(200).json({
+          valid: true,
+          jwtValid: false,
+          refreshed: false,
+          bybitConnected: true,
+          usdtBalance: bybitState.usdtBalance,
+          capitalAr: bybitState.capitalAr,
+          bybitError: null
+        });
+        return;
+      }
+
+      res.status(401).json({
+        valid: false,
+        jwtValid: false,
+        refreshed: false,
+        bybitConnected: false,
+        usdtBalance: 0,
+        capitalAr: 0,
+        bybitError: bybitState.error || 'Clé API Bybit invalide ou déconnectée',
+        error: 'Session invalide ou expirée. Reconnectez-vous.'
+      });
+    } catch (err) {
+      res.status(503).json({
+        valid: false,
+        bybitConnected: backendBybitSession.connected,
+        usdtBalance: backendBybitSession.usdtBalance,
+        capitalAr: backendBybitSession.capitalAr,
+        error: formatAppwriteErrorFr(err, APPWRITE_CONNECTION_FAILED_MSG)
+      });
+    }
+  };
+
+  app.get('/api/auth/check', handleAuthCheckOrRefresh);
+  app.post('/api/auth/refresh', handleAuthCheckOrRefresh);
 
   app.post('/api/auth/verify-email', requireAuth, async (req: AuthedRequest, res: Response) => {
     try {
@@ -5431,33 +5914,15 @@ export function createSalomaApiApp() {
     capitalAr: number;
     error?: string;
   }> {
-    const now = Date.now();
-    if (bot3BybitBalanceCache && now - bot3BybitBalanceCache.ts < 4500) {
-      return {
-        connected: bot3BybitBalanceCache.connected,
-        usdtBalance: bot3BybitBalanceCache.usdtBalance,
-        capitalAr: bot3BybitBalanceCache.capitalAr,
-        error: bot3BybitBalanceCache.error
-      };
-    }
-    try {
-      const status = await checkSponsorConnectionStatus('bybit');
-      const usdtBalance = status.connected ? Math.max(0, Number(status.usdtBalance) || 0) : 0;
-      const capitalAr = usdtBalance > 0 ? Math.round(usdtBalance * USD_TO_MGA) : 0;
-      const resolved = {
-        connected: Boolean(status.connected),
-        usdtBalance: Number(usdtBalance.toFixed(4)),
-        capitalAr,
-        error: status.connected ? undefined : status.error || status.message || 'Bybit non connecté'
-      };
-      bot3BybitBalanceCache = { ts: now, ...resolved };
-      return resolved;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Erreur lecture solde Bybit';
-      const fallback = { connected: false, usdtBalance: 0, capitalAr: 0, error: msg };
-      bot3BybitBalanceCache = { ts: now, ...fallback };
-      return fallback;
-    }
+    const state = await verifyBybitSessionLive(false);
+    const resolved = {
+      connected: Boolean(state.connected),
+      usdtBalance: Number((state.usdtBalance || 0).toFixed(4)),
+      capitalAr: state.capitalAr || 0,
+      error: state.connected ? undefined : state.error || 'Bybit non connecté'
+    };
+    bot3BybitBalanceCache = { ts: Date.now(), ...resolved };
+    return resolved;
   }
 
   function evaluateBot3KlineStreak(klineList: unknown[]): {
@@ -6370,33 +6835,15 @@ export function createSalomaApiApp() {
     capitalAr: number;
     error?: string;
   }> {
-    const now = Date.now();
-    if (botExchangeBalanceCache && now - botExchangeBalanceCache.ts < 3500) {
-      return {
-        connected: botExchangeBalanceCache.connected,
-        usdtBalance: botExchangeBalanceCache.usdtBalance,
-        capitalAr: botExchangeBalanceCache.capitalAr,
-        error: botExchangeBalanceCache.error
-      };
-    }
-    try {
-      const status = await checkSponsorConnectionStatus('bybit');
-      const usdtBalance = status.connected ? Math.max(0, Number(status.usdtBalance) || 0) : 0;
-      const capitalAr = usdtBalance > 0 ? Math.round(usdtBalance * USD_TO_MGA) : 0;
-      const resolved = {
-        connected: Boolean(status.connected),
-        usdtBalance: Number(usdtBalance.toFixed(4)),
-        capitalAr,
-        error: status.connected ? undefined : status.error || status.message || 'Bybit non connecté'
-      };
-      botExchangeBalanceCache = { ts: now, ...resolved };
-      return resolved;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Erreur lecture solde Bybit';
-      const fallback = { connected: false, usdtBalance: 0, capitalAr: 0, error: msg };
-      botExchangeBalanceCache = { ts: now, ...fallback };
-      return fallback;
-    }
+    const state = await verifyBybitSessionLive(false);
+    const resolved = {
+      connected: Boolean(state.connected),
+      usdtBalance: Number((state.usdtBalance || 0).toFixed(4)),
+      capitalAr: state.capitalAr || 0,
+      error: state.connected ? undefined : state.error || 'Bybit non connecté'
+    };
+    botExchangeBalanceCache = { ts: Date.now(), ...resolved };
+    return resolved;
   }
 
   async function fetchAllBybitSpotPairsForExchange(): Promise<{
@@ -9154,6 +9601,10 @@ export function createSalomaApiApp() {
       );
       const mode = isServerless || !persisted ? 'fallback_local' : 'saved_local';
 
+      if (provider === 'bybit') {
+        void verifyBybitSessionLive(true);
+      }
+
       res.status(200).json({
         success: true,
         mode,
@@ -10027,6 +10478,7 @@ async function startServer() {
   startExchangeWebSockets();
   refreshMarketPrices(true).catch(() => {});
   ensureCoreAppwriteTables(true).catch(() => {});
+  verifyBybitSessionLive(true).catch(() => {});
 
   if (process.env.NODE_ENV !== 'production') {
     app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req, res) => {

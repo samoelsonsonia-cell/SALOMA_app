@@ -159,6 +159,133 @@ export function subscribeToNotificationsStream<T>(
   };
 }
 
+export interface SalomaAuthCheckResult {
+  valid: boolean;
+  jwtValid?: boolean;
+  refreshed?: boolean;
+  sessionSecret?: string;
+  token?: string;
+  userId?: string;
+  email?: string;
+  name?: string;
+  bybitConnected: boolean;
+  usdtBalance: number;
+  capitalAr: number;
+  bybitError?: string | null;
+  error?: string;
+}
+
+let salomaHintUserId = '';
+let salomaHintEmail = '';
+let salomaLatestToken = '';
+let salomaTokenRefresher: ((nextToken: string) => void) | null = null;
+let authCheckInFlight: Promise<SalomaAuthCheckResult> | null = null;
+
+export function setSalomaAuthIdentityHints(userId?: string | null, email?: string | null) {
+  salomaHintUserId = String(userId || '').trim();
+  salomaHintEmail = String(email || '').trim().toLowerCase();
+}
+
+export function registerSalomaTokenRefresher(cb: ((nextToken: string) => void) | null) {
+  salomaTokenRefresher = cb;
+}
+
+function applyRefreshedToken(nextToken?: string | null) {
+  const clean = String(nextToken || '').trim();
+  if (!clean || clean === COOKIE_SESSION_MARKER) return;
+  salomaLatestToken = clean;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('saloma_session_secret', clean);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  if (salomaTokenRefresher) {
+    try {
+      salomaTokenRefresher(clean);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export async function checkSalomaAuthAndBybit(
+  token?: string | null
+): Promise<SalomaAuthCheckResult> {
+  if (authCheckInFlight) return authCheckInFlight;
+
+  authCheckInFlight = (async () => {
+    const effectiveToken =
+      token && token !== COOKIE_SESSION_MARKER
+        ? token
+        : salomaLatestToken ||
+          (typeof localStorage !== 'undefined'
+            ? localStorage.getItem('saloma_session_secret') || ''
+            : '');
+
+    const headers: Record<string, string> = {
+      Accept: 'application/json'
+    };
+    if (effectiveToken && effectiveToken !== COOKIE_SESSION_MARKER) {
+      headers.Authorization = `Bearer ${effectiveToken}`;
+    }
+    if (salomaHintUserId) headers['x-saloma-user-id'] = salomaHintUserId;
+    if (salomaHintEmail) headers['x-saloma-user-email'] = salomaHintEmail;
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 10000) : null;
+    try {
+      const res = await fetch('/api/auth/check', {
+        method: 'GET',
+        headers,
+        credentials: 'same-origin',
+        signal: controller?.signal
+      });
+      if (timer) clearTimeout(timer);
+      const headerFresh = res.headers.get('X-Saloma-Refresh-Token');
+      if (headerFresh) applyRefreshedToken(headerFresh);
+
+      const contentType = res.headers.get('content-type') || '';
+      const data = contentType.includes('application/json')
+        ? ((await res.json().catch(() => ({}))) as Partial<SalomaAuthCheckResult>)
+        : {};
+
+      const bodyFresh = data.sessionSecret || data.token;
+      if (bodyFresh) applyRefreshedToken(bodyFresh);
+
+      return {
+        valid: Boolean(data.valid),
+        jwtValid: data.jwtValid,
+        refreshed: data.refreshed,
+        sessionSecret: bodyFresh || headerFresh || undefined,
+        token: bodyFresh || headerFresh || undefined,
+        userId: data.userId,
+        email: data.email,
+        name: data.name,
+        bybitConnected: Boolean(data.bybitConnected),
+        usdtBalance: Number(data.usdtBalance) || 0,
+        capitalAr: Number(data.capitalAr) || 0,
+        bybitError: data.bybitError ?? null,
+        error: data.error
+      };
+    } catch {
+      if (timer) clearTimeout(timer);
+      return {
+        valid: false,
+        bybitConnected: false,
+        usdtBalance: 0,
+        capitalAr: 0,
+        error: 'Erreur réseau vérification session.'
+      };
+    } finally {
+      authCheckInFlight = null;
+    }
+  })();
+
+  return authCheckInFlight;
+}
+
 export async function apiRequest<T>(
   path: string,
   options: {
@@ -169,13 +296,24 @@ export async function apiRequest<T>(
     adminEmail?: string | null;
     adminToken?: string | null;
     timeoutMs?: number;
+    _retriedAfterRefresh?: boolean;
   } = {}
 ): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json'
   };
-  if (options.token && options.token !== COOKIE_SESSION_MARKER) {
-    headers.Authorization = `Bearer ${options.token}`;
+  const effectiveToken =
+    options.token && options.token !== COOKIE_SESSION_MARKER
+      ? options.token
+      : null;
+  if (effectiveToken) {
+    headers.Authorization = `Bearer ${effectiveToken}`;
+  }
+  if (salomaHintUserId) {
+    headers['x-saloma-user-id'] = salomaHintUserId;
+  }
+  if (salomaHintEmail) {
+    headers['x-saloma-user-email'] = salomaHintEmail;
   }
   if (options.adminPin) {
     headers['x-admin-pin'] = options.adminPin;
@@ -224,6 +362,29 @@ export async function apiRequest<T>(
     throw netErr;
   }
   if (timer) clearTimeout(timer);
+
+  const refreshedHeaderToken = res.headers.get('X-Saloma-Refresh-Token');
+  if (refreshedHeaderToken) {
+    applyRefreshedToken(refreshedHeaderToken);
+  }
+
+  // Silent auto-refresh on 401 when Bybit API or backend session can silently re-authenticate
+  const isAuthEndpoint =
+    path.startsWith('/api/auth/login') ||
+    path.startsWith('/api/auth/register') ||
+    path.startsWith('/api/auth/check') ||
+    path.startsWith('/api/auth/refresh');
+  if (res.status === 401 && !options._retriedAfterRefresh && !isAuthEndpoint && effectiveToken) {
+    const authCheck = await checkSalomaAuthAndBybit(effectiveToken);
+    if (authCheck.valid && (authCheck.sessionSecret || authCheck.token)) {
+      const freshTok = authCheck.sessionSecret || authCheck.token || effectiveToken;
+      return apiRequest<T>(path, {
+        ...options,
+        token: freshTok,
+        _retriedAfterRefresh: true
+      });
+    }
+  }
 
   const contentType = res.headers.get('content-type') || '';
   const isHtmlFallback = contentType.includes('text/html');

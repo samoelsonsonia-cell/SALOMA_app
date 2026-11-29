@@ -249,9 +249,14 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
             <span className="font-mono-num font-black text-lg text-white">
               {bybitCapitalAr.toLocaleString('fr-FR')} Ar
             </span>
-            <span className="font-mono-num text-[11px] text-emerald-300 block">
-              {bybitUsdtBalance.toFixed(2)} USDT
-              {!bybitConnected && bybitError ? ` · ${bybitError}` : ''}
+            <span
+              className={`font-mono-num text-[11px] font-bold block ${
+                bybitConnected ? 'text-emerald-300' : 'text-rose-400'
+              }`}
+            >
+              {bybitConnected
+                ? `Bybit: Connecté - ${bybitUsdtBalance.toFixed(2)} USDT`
+                : `Bybit: Déconnecté${bybitError ? ` · ${bybitError}` : ''}`}
             </span>
           </div>
           <button

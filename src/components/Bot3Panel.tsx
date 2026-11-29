@@ -168,7 +168,7 @@ export const Bot3Panel: React.FC<Bot3PanelProps> = ({ engine, coins, formatCoinP
         </span>
       </div>
 
-      {appwriteError && (
+      {appwriteError && !bybitConnected && (
         <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-400/50 text-amber-200 text-[11px] font-bold">
           {appwriteError} — Solde affiché : 0 Ar
         </div>
@@ -221,17 +221,17 @@ export const Bot3Panel: React.FC<Bot3PanelProps> = ({ engine, coins, formatCoinP
               </span>
             </div>
             <span className="text-[10px] font-mono-num text-purple-300 block mt-1">
-              Solde Bybit réel :{' '}
-              <strong className={bybitUsdtBalance > 0 ? 'text-emerald-300' : 'text-rose-300'}>
-                {bybitUsdtBalance.toLocaleString('fr-FR', {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 4
-                })}{' '}
-                USDT
+              <strong className={bybitConnected ? 'text-emerald-300' : 'text-rose-400'}>
+                {bybitConnected
+                  ? `Bybit: Connecté - ${bybitUsdtBalance.toLocaleString('fr-FR', {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 4
+                    })} USDT`
+                  : 'Bybit: Déconnecté'}
               </strong>
               {!bybitConnected && bybitError
                 ? ` · ${bybitError}`
-                : bybitUsdtBalance <= 0
+                : bybitConnected && bybitUsdtBalance <= 0
                 ? ' · 0 USDT — Pas de trade'
                 : ''}
             </span>

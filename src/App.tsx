@@ -109,6 +109,9 @@ import {
   APPWRITE_CONNECTION_FAILED_MSG,
   hasAppwriteClientConfig,
   apiRequest,
+  checkSalomaAuthAndBybit,
+  registerSalomaTokenRefresher,
+  setSalomaAuthIdentityHints,
   isApiNotFoundError,
   isTurnstileRetryError,
   directAppwriteLogin,
@@ -863,6 +866,14 @@ export default function App() {
           throw directErr;
         }
       }
+      const authCheck = await checkSalomaAuthAndBybit(token).catch(() => null);
+      if (authCheck?.valid && authCheck.bybitConnected) {
+        if (authCheck.sessionSecret) {
+          setSessionToken(authCheck.sessionSecret);
+        }
+        setAppwriteStatusError(null);
+        return;
+      }
       const msg = err instanceof Error ? err.message : APPWRITE_CONNECTION_FAILED_MSG;
       setAppwriteStatusError(msg);
       setWalletRow(null);
@@ -995,12 +1006,26 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    registerSalomaTokenRefresher(nextToken => {
+      setSessionToken(nextToken);
+    });
+    return () => {
+      registerSalomaTokenRefresher(null);
+    };
+  }, []);
+
+  useEffect(() => {
+    setSalomaAuthIdentityHints(userRow?.user_id || userRow?.$id, userRow?.email);
+  }, [userRow?.user_id, userRow?.$id, userRow?.email]);
+
+  useEffect(() => {
     if (!sessionToken) {
       setBootstrapping(false);
       return;
     }
     let cancelled = false;
     (async () => {
+      let activeToken = sessionToken;
       try {
         let sess: {
           userId: string;
@@ -1009,7 +1034,7 @@ export default function App() {
           wallet: AppwriteWalletRow;
         };
 
-        if (sessionToken === COOKIE_SESSION_MARKER) {
+        if (activeToken === COOKIE_SESSION_MARKER) {
           sess = await directAppwriteGetSession();
         } else {
           try {
@@ -1018,20 +1043,47 @@ export default function App() {
               requiresEmailVerification: boolean;
               user: AppwriteUserRow;
               wallet: AppwriteWalletRow;
-            }>('/api/me/session', { token: sessionToken, timeoutMs: 5000 });
+            }>('/api/me/session', { token: activeToken, timeoutMs: 6000 });
           } catch (err) {
-            if (!isApiNotFoundError(err)) throw err;
-            sess = await directAppwriteGetSession();
+            if (isApiNotFoundError(err)) {
+              sess = await directAppwriteGetSession();
+            } else {
+              const authCheck = await checkSalomaAuthAndBybit(activeToken);
+              if (authCheck.valid && authCheck.bybitConnected) {
+                if (authCheck.sessionSecret) {
+                  activeToken = authCheck.sessionSecret;
+                  setSessionToken(activeToken);
+                }
+                sess = await apiRequest<{
+                  userId: string;
+                  requiresEmailVerification: boolean;
+                  user: AppwriteUserRow;
+                  wallet: AppwriteWalletRow;
+                }>('/api/me/session', { token: activeToken, timeoutMs: 6000 });
+              } else {
+                throw err;
+              }
+            }
           }
         }
 
         if (cancelled) return;
+        setAppwriteStatusError(null);
         setUserRow(sess.user);
         setWalletRow(sess.wallet);
-        await loadDashboard(sessionToken);
+        await loadDashboard(activeToken).catch(() => {});
         if (!cancelled) setScreen('main');
       } catch (err) {
         if (!cancelled) {
+          const authCheck = await checkSalomaAuthAndBybit(activeToken);
+          if (authCheck.valid && authCheck.bybitConnected) {
+            if (authCheck.sessionSecret) {
+              setSessionToken(authCheck.sessionSecret);
+            }
+            setAppwriteStatusError(null);
+            setScreen('main');
+            return;
+          }
           const apiErr = err as ApiError | undefined;
           if (apiErr && (apiErr.appwriteConfigMissing || apiErr.appwriteError || apiErr.isNetworkError)) {
             setAppwriteStatusError(apiErr.message || APPWRITE_CONNECTION_FAILED_MSG);
@@ -6689,12 +6741,25 @@ export default function App() {
                    ==================================================== */}
                 {tradeStrategyChoice === 'BOT' && (
                   <div className="p-3.5 rounded-2xl bg-[#1D1240] border-2 border-emerald-500/50 space-y-3 shadow-[0_0_20px_rgba(16,185,129,0.18)]">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div className="flex items-center gap-2">
                         <Bot className="w-4 h-4 text-emerald-400" />
                         <span className="text-xs font-black text-white">Bots Trading Automatiques</span>
                       </div>
-                      <span className="text-[10px] font-mono font-bold text-emerald-300">Exécution Auto</span>
+                      <span
+                        className={`text-[10px] font-mono-num font-bold ${
+                          bot3Engine.bybitConnected || botExchangeEngine.bybitConnected
+                            ? 'text-emerald-300'
+                            : 'text-rose-400'
+                        }`}
+                      >
+                        {bot3Engine.bybitConnected || botExchangeEngine.bybitConnected
+                          ? `Bybit: Connecté - ${(bot3Engine.bybitConnected
+                              ? bot3Engine.bybitUsdtBalance
+                              : botExchangeEngine.bybitUsdtBalance
+                            ).toFixed(2)} USDT`
+                          : 'Bybit: Déconnecté'}
+                      </span>
                     </div>
 
                     {/* CHOIX DES BOTS : SPOT GRID BOT (BOT 1), ROBOT ÉCHANGE (BOT 2) & BOT 3 TRÈS INTELLIGENT */}

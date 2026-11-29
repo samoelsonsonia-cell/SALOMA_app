@@ -4,6 +4,7 @@ import type { Bot3AvatarMood } from '../components/Bot3AvatarScene.tsx';
 import {
   apiRequest,
   APPWRITE_CONNECTION_FAILED_MSG,
+  checkSalomaAuthAndBybit,
   COOKIE_SESSION_MARKER,
   type ApiError
 } from '../lib/appwrite.ts';
@@ -333,7 +334,8 @@ export function useBot3Engine({
   onNotifyRef.current = onNotify;
   const saveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const effectiveAppwriteError = appwriteError || remoteError;
+  const effectiveAppwriteError =
+    appwriteError && bybitConnected ? null : appwriteError || remoteError;
 
   const coinTradesToday = useMemo(() => {
     const merged: Record<string, number> = {};
@@ -352,21 +354,37 @@ export function useBot3Engine({
   // The frontend NEVER executes trades locally — Backend / Appwrite Function "bot-saloma" runs 24/7.
   const fetchRemoteBot3State = useCallback(async () => {
     if (!sessionToken || sessionToken === COOKIE_SESSION_MARKER) return;
+
+    let activeToken = sessionToken;
+    const isSessionText = (m?: string | null) => {
+      const low = String(m || '').toLowerCase();
+      return low.includes('session invalide') || low.includes('session expir');
+    };
+
     if (appwriteError) {
-      setState(prev => ({
-        ...prev,
-        enabled: false,
-        capitalAr: 0,
-        dayStartCapitalAr: 0,
-        equityCurve: []
-      }));
-      setBybitUsdtBalance(0);
-      setBybitConnected(false);
-      setActivePosition(null);
-      setScannedSymbol('');
-      setAvatarMood('OFF');
-      setStatusLabel(appwriteError);
-      return;
+      const checkRes = await checkSalomaAuthAndBybit(activeToken);
+      if (checkRes.valid && checkRes.bybitConnected) {
+        if (checkRes.sessionSecret) activeToken = checkRes.sessionSecret;
+        setBybitConnected(true);
+        setBybitUsdtBalance(Math.max(0, Number(checkRes.usdtBalance) || 0));
+        setBybitError(null);
+        setRemoteError(null);
+      } else if (!checkRes.bybitConnected && !isSessionText(appwriteError)) {
+        setState(prev => ({
+          ...prev,
+          enabled: false,
+          capitalAr: 0,
+          dayStartCapitalAr: 0,
+          equityCurve: []
+        }));
+        setBybitUsdtBalance(0);
+        setBybitConnected(false);
+        setActivePosition(null);
+        setScannedSymbol('');
+        setAvatarMood('OFF');
+        setStatusLabel(appwriteError);
+        return;
+      }
     }
 
     const dayKey = getLocalDayKey();
@@ -374,7 +392,7 @@ export function useBot3Engine({
     try {
       const res = await apiRequest<RemoteBot3StateResponse>(
         `/api/bot3/state?dayKey=${encodeURIComponent(dayKey)}&tzOffset=${tzOffset}`,
-        { token: sessionToken, timeoutMs: 12000 }
+        { token: activeToken, timeoutMs: 12000 }
       );
       setRemoteError(null);
       const realBal = Math.max(0, Math.round(res.liveBalanceAr || 0));
@@ -434,10 +452,66 @@ export function useBot3Engine({
       });
     } catch (err) {
       const apiErr = err as ApiError | undefined;
-      const msg = apiErr?.message || APPWRITE_CONNECTION_FAILED_MSG;
+      const checkRes = await checkSalomaAuthAndBybit(activeToken);
+      if (checkRes.valid && checkRes.bybitConnected) {
+        const nextTok = checkRes.sessionSecret || activeToken;
+        setBybitConnected(true);
+        setBybitUsdtBalance(Math.max(0, Number(checkRes.usdtBalance) || 0));
+        setBybitError(null);
+        setRemoteError(null);
+        if (nextTok && nextTok !== activeToken) {
+          try {
+            const retryRes = await apiRequest<RemoteBot3StateResponse>(
+              `/api/bot3/state?dayKey=${encodeURIComponent(dayKey)}&tzOffset=${tzOffset}`,
+              { token: nextTok, timeoutMs: 12000 }
+            );
+            const rBal = Math.max(0, Math.round(retryRes.liveBalanceAr || 0));
+            const rUsdt = Math.max(0, Number(retryRes.bybitUsdtBalance || 0));
+            setBybitUsdtBalance(rUsdt);
+            setBybitConnected(Boolean(retryRes.bybitConnected));
+            setBybitError(retryRes.bybitError || null);
+            setState(prev => ({
+              ...prev,
+              enabled: rBal > 0 ? Boolean(retryRes.setting.enabled) : false,
+              capitalAr: rBal
+            }));
+            return;
+          } catch {
+            // Keep Bybit connected state visible without throwing "Session invalide"
+          }
+        }
+        setState(prev => ({
+          ...prev,
+          capitalAr: Math.max(prev.capitalAr, Number(checkRes.capitalAr) || 0)
+        }));
+        setStatusLabel(
+          checkRes.usdtBalance > 0
+            ? `Bybit: Connecté - ${checkRes.usdtBalance.toFixed(2)} USDT`
+            : 'Bybit connecté'
+        );
+        return;
+      }
+
+      // Only show "Session invalide" if BOTH JWT invalid AND Bybit API failed
+      if (checkRes.bybitConnected) {
+        setBybitConnected(true);
+        setBybitUsdtBalance(Math.max(0, Number(checkRes.usdtBalance) || 0));
+        setBybitError(null);
+        setRemoteError(null);
+        return;
+      }
+
+      const rawMsg = apiErr?.message || APPWRITE_CONNECTION_FAILED_MSG;
+      const msg =
+        !checkRes.valid && !checkRes.bybitConnected
+          ? isSessionText(rawMsg)
+            ? rawMsg
+            : checkRes.bybitError || rawMsg
+          : rawMsg;
       setRemoteError(msg);
       setBybitUsdtBalance(0);
       setBybitConnected(false);
+      setBybitError(checkRes.bybitError || msg);
       setState(prev => ({
         ...prev,
         enabled: false,
