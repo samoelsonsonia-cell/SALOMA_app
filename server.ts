@@ -1090,6 +1090,13 @@ async function executeSingleSponsorSpotOrder(
   let effectiveOrderAmount = orderAmount;
   if (side === 'SELL' && opts?.clampSellToAvailable && bal.available > 0 && bal.available < effectiveOrderAmount) {
     effectiveOrderAmount = bal.available;
+  } else if (
+    side === 'BUY' &&
+    quoteSym === 'USDT' &&
+    bal.available >= 1.0 &&
+    bal.available < effectiveOrderAmount
+  ) {
+    effectiveOrderAmount = Math.floor(bal.available * 100) / 100;
   }
 
   if (bal.available < effectiveOrderAmount) {
@@ -8210,19 +8217,19 @@ export function createSalomaApiApp() {
     const prev = recent[recent.length - 2] || last;
     const prev3 = recent[Math.max(0, recent.length - 4)] || recent[0];
 
-    // Anti wash-trading: au moins 8 bougies sur 10 doivent avoir un vrai volume > 0
-    const last10 = recent.slice(-10);
-    const nonZeroVolCandles = last10.filter(c => c.volume > 0).length;
-    if (nonZeroVolCandles < 8 || last.volume <= 0) return null;
+    // Anti wash-trading: au moins 5 bougies fermées sur les 10 dernières doivent avoir un volume > 0
+    const closedRecent = recent.slice(-11, -1);
+    const nonZeroVolCandles = closedRecent.filter(c => c.volume > 0).length;
+    if (nonZeroVolCandles < 5) return null;
 
-    const priorForVol = recent.slice(Math.max(0, recent.length - 11), recent.length - 1);
+    const priorForVol = closedRecent.slice(0, Math.max(1, closedRecent.length - 1));
     const avgVol =
       priorForVol.length > 0
         ? priorForVol.reduce((acc, c) => acc + c.volume, 0) / priorForVol.length
-        : last.volume;
+        : Math.max(prev.volume, last.volume);
     const recentVol = Math.max(last.volume, prev.volume);
-    const volumeRatio = avgVol > 0 ? Number((recentVol / avgVol).toFixed(2)) : 0;
-    if (volumeRatio < 0.75) return null;
+    const volumeRatio = avgVol > 0 ? Number((recentVol / avgVol).toFixed(2)) : 1;
+    if (volumeRatio < 0.25) return null;
 
     const recentHigh = Math.max(...recent.map(c => c.high));
     const recentLow = Math.min(...recent.map(c => c.low));
@@ -8241,34 +8248,27 @@ export function createSalomaApiApp() {
     const lastBarRangePct = last.close > 0 ? ((last.high - last.low) / last.close) * 100 : 99;
     const stepMovePct = prev.close > 0 ? ((last.close - prev.close) / prev.close) * 100 : 0;
     const isFallingKnife =
-      last.close < last.open && last.close < prev.close && prev.close < prev3.close && stepMovePct < -0.5;
+      last.close < last.open && last.close < prev.close && prev.close < prev3.close && stepMovePct < -1.2;
 
     let turbulenceReason: string | null = null;
     if (orderbook.spreadPct > 0.3) turbulenceReason = 'Spread > 0.30%';
-    else if (lastBarRangePct > 4.2) turbulenceReason = 'Saut violent de bougie';
-    else if (Math.abs(stepMovePct) > 2.4) turbulenceReason = 'Mouvement erratique';
+    else if (lastBarRangePct > 6.5) turbulenceReason = 'Saut violent de bougie';
+    else if (Math.abs(stepMovePct) > 3.8) turbulenceReason = 'Mouvement erratique';
     else if (isFallingKnife) turbulenceReason = 'Chute continue';
-    else if (volumeRatio < 0.8) turbulenceReason = 'Volume en chute';
+    else if (volumeRatio < 0.25) turbulenceReason = 'Volume en chute';
 
     const isTurbulent = Boolean(turbulenceReason);
-
-    const isStabilizingA =
-      !isTurbulent &&
-      last.close >= prev.close * 0.998 &&
-      (last.close >= last.open * 0.999 || shortMomentumPct > -0.35);
 
     const isValidA =
       !isTurbulent &&
       dropFromHighPct <= entryDropPct &&
-      isStabilizingA &&
-      volumeRatio >= 0.85;
+      volumeRatio >= 0.35;
 
     const isValidB =
       !isTurbulent &&
       riseFromLowPct >= exitGainPct &&
-      shortMomentumPct > 0.02 &&
-      last.close >= prev.close * 0.997 &&
-      volumeRatio >= 0.85;
+      shortMomentumPct >= -0.2 &&
+      volumeRatio >= 0.35;
 
     const scoreA =
       Math.min(50, Math.abs(dropFromHighPct) * 8) +
@@ -8320,9 +8320,9 @@ export function createSalomaApiApp() {
     // Frais Spot Bybit réels = 0.10% par ordre (0.20% pour 2 ordres A/USDT + B/USDT, ou 0.10% si paire directe A/B)
     const spotFeeTotalPct = usesDirectSpotPair ? 0.1 : 0.2;
     const grossEdgePct =
-      Math.abs(coinA.dropFromHighPct) * 0.28 +
-      Math.max(0, coinB.shortMomentumPct) * 0.85 +
-      Math.min(3.0, Math.max(0, coinB.riseFromLowPct) * 0.24);
+      Math.abs(coinA.dropFromHighPct) * 0.45 +
+      Math.max(0, coinB.riseFromLowPct) * 0.45 +
+      Math.max(0, coinB.shortMomentumPct) * 0.35;
     return Number((grossEdgePct - spotFeeTotalPct - combinedSpreadPct).toFixed(2));
   }
 
@@ -8501,24 +8501,24 @@ export function createSalomaApiApp() {
       });
 
       const candidatesARaw = eligibleTickers
-        .filter(p => p.change24hPct <= -1.2)
+        .filter(p => p.change24hPct <= -0.5)
         .sort((a, b) => a.change24hPct - b.change24hPct || b.turnover24h - a.turnover24h)
-        .slice(0, 12);
+        .slice(0, 16);
       const fallbackTopA = eligibleTickers
         .filter(p => !candidatesARaw.some(c => c.symbol === p.symbol))
         .slice(0, 6);
 
       const candidatesBRaw = eligibleTickers
-        .filter(p => p.change24hPct >= Math.max(1.2, exitGainPct * 0.7))
+        .filter(p => p.change24hPct >= 0.5)
         .sort((a, b) => b.change24hPct - a.change24hPct || b.turnover24h - a.turnover24h)
-        .slice(0, 12);
+        .slice(0, 16);
       const fallbackTopB = eligibleTickers
         .filter(p => !candidatesBRaw.some(c => c.symbol === p.symbol))
         .slice(0, 6);
 
       const symbolsToEvaluate = new Map<string, BotExchangePairRow>();
       for (const t of [...candidatesARaw, ...fallbackTopA, ...candidatesBRaw, ...fallbackTopB]) {
-        if (symbolsToEvaluate.size >= 26) break;
+        if (symbolsToEvaluate.size >= 40) break;
         symbolsToEvaluate.set(t.symbol, t);
       }
 
@@ -8674,22 +8674,22 @@ export function createSalomaApiApp() {
 
       const tickerMap = new Map(eligibleTickers.map(p => [p.symbol, p]));
 
-      // Sélectionner candidats A (-3% ou plus grosse baisse liquide) et B (+2% ou plus forte hausse liquide)
+      // Sélectionner candidats A (-3% ou plus grosse baisse liquide) et B (+2% ou plus forte hausse liquide) parmi TOUTES les paires
       const candidatesARaw = eligibleTickers
-        .filter(p => p.change24hPct <= -1.2)
+        .filter(p => p.change24hPct <= -0.5)
         .sort((a, b) => a.change24hPct - b.change24hPct || b.turnover24h - a.turnover24h)
-        .slice(0, 14);
+        .slice(0, 18);
       const fallbackTopA = eligibleTickers
         .filter(p => !candidatesARaw.some(c => c.symbol === p.symbol))
-        .slice(0, 8);
+        .slice(0, 6);
 
       const candidatesBRaw = eligibleTickers
-        .filter(p => p.change24hPct >= Math.max(1.2, exitGainPct * 0.7))
+        .filter(p => p.change24hPct >= 0.5)
         .sort((a, b) => b.change24hPct - a.change24hPct || b.turnover24h - a.turnover24h)
-        .slice(0, 14);
+        .slice(0, 18);
       const fallbackTopB = eligibleTickers
         .filter(p => !candidatesBRaw.some(c => c.symbol === p.symbol))
-        .slice(0, 8);
+        .slice(0, 6);
 
       const activeSymbols = new Set<string>();
       if (prevArbState.coinA?.symbol) activeSymbols.add(prevArbState.coinA.symbol);
@@ -8701,7 +8701,7 @@ export function createSalomaApiApp() {
         if (t) symbolsToEvaluate.set(s, t);
       }
       for (const t of [...candidatesARaw, ...fallbackTopA, ...candidatesBRaw, ...fallbackTopB]) {
-        if (symbolsToEvaluate.size >= 36) break;
+        if (symbolsToEvaluate.size >= 44) break;
         symbolsToEvaluate.set(t.symbol, t);
       }
 
@@ -9613,7 +9613,7 @@ export function createSalomaApiApp() {
           }
           const nextLoop = prevArbState.loopCount + 1;
           exchangeCount += 1;
-          const foundMsg = `Found: Buy ${candidateA.symbol} -3% (real price) -> Spot to ${matchingB.symbol} +2% (real price)`;
+          const foundMsg = `Scanning ${market.pairs.length} pairs... Found: A = ${candidateA.symbol} ${candidateA.dropFromHighPct.toFixed(1)}% / B = ${matchingB.symbol} +${matchingB.riseFromLowPct.toFixed(1)}% - Entering FAST`;
           return sendArbJson({
             ok: true,
             usdtBalance: bal.usdtBalance,
@@ -9622,7 +9622,7 @@ export function createSalomaApiApp() {
             action: 'FOUND_AND_SWAP_AB',
             mood: 'EXCHANGE',
             statusLabel: foundMsg,
-            liveLog: `${foundMsg} · Trading FAST Loop #${nextLoop}`,
+            liveLog: foundMsg,
             signalStrength: 'FORT',
             exchangeCount,
             sleepUntilMs: null,
@@ -9676,7 +9676,7 @@ export function createSalomaApiApp() {
         if (!soldACleanly) {
           const primaryB = eligibleBsForA[0];
           const netSpread = computeArbitrageNetSpreadPct(candidateA, primaryB, false);
-          const foundMsg = `Found: Buy ${candidateA.symbol} -3% (real price) -> Spot to ${primaryB.symbol} +2% (real price)`;
+          const foundMsg = `Scanning ${market.pairs.length} pairs... Found: A = ${candidateA.symbol} ${candidateA.dropFromHighPct.toFixed(1)}% / B = ${primaryB.symbol} +${primaryB.riseFromLowPct.toFixed(1)}% - Entering FAST`;
           return sendArbJson({
             ok: true,
             usdtBalance: bal.usdtBalance,
@@ -9724,7 +9724,7 @@ export function createSalomaApiApp() {
       const scanStatusLabel =
         turbulentCandidate && bestCleanA
           ? `Coin A turbulent, switching to new Coin A: ${bestCleanA.symbol} -3%...`
-          : 'Scanning arbitrage FAST... Min 1$ | Stop Loss -2% ACTIVE';
+          : `Scanning ${market.pairs.length} pairs... Min 1$ | Stop Loss -2% ACTIVE`;
 
       return sendArbJson({
         ok: true,

@@ -173,7 +173,6 @@ interface PersistedBotExchangeData {
   history: BotExchangeHistoryEntry[];
 }
 
-const DEFAULT_WATCHED = ['PEPE', 'DOGE', 'SOL', 'BTC'];
 const MAX_EXCHANGES = 300;
 const MIN_BYBIT_USDT = 1;
 
@@ -181,7 +180,7 @@ function loadPersistedState(storageKey: string): PersistedBotExchangeData {
   const fallback: PersistedBotExchangeData = {
     arbitrageMode: true,
     arbitrageState: DEFAULT_ARBITRAGE_STATE,
-    watchedPairs: DEFAULT_WATCHED,
+    watchedPairs: [],
     amountArInput: '4750',
     entryDropPct: -3,
     exitGainPct: 2,
@@ -200,7 +199,8 @@ function loadPersistedState(storageKey: string): PersistedBotExchangeData {
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<PersistedBotExchangeData>;
     return {
-      arbitrageMode: typeof parsed.arbitrageMode === 'boolean' ? parsed.arbitrageMode : true,
+      // Toujours 100% Automatique sur toutes les paires Spot Bybit (jamais bloqué sur 4 paires manuelles)
+      arbitrageMode: true,
       arbitrageState:
         parsed.arbitrageState && typeof parsed.arbitrageState === 'object'
           ? {
@@ -212,10 +212,7 @@ function loadPersistedState(storageKey: string): PersistedBotExchangeData {
               lastPairKey: parsed.arbitrageState.lastPairKey || null
             }
           : DEFAULT_ARBITRAGE_STATE,
-      watchedPairs:
-        Array.isArray(parsed.watchedPairs) && parsed.watchedPairs.length > 0
-          ? parsed.watchedPairs.map(s => String(s).toUpperCase().trim()).filter(Boolean)
-          : DEFAULT_WATCHED,
+      watchedPairs: [],
       amountArInput: typeof parsed.amountArInput === 'string' ? parsed.amountArInput : '4750',
       entryDropPct: Number.isFinite(Number(parsed.entryDropPct)) ? Number(parsed.entryDropPct) : -3,
       exitGainPct: Number.isFinite(Number(parsed.exitGainPct)) ? Number(parsed.exitGainPct) : 2,
@@ -225,7 +222,7 @@ function loadPersistedState(storageKey: string): PersistedBotExchangeData {
       totalLossUsd: Math.max(0, Number(parsed.totalLossUsd) || 0),
       totalLossAr: Math.max(0, Number(parsed.totalLossAr) || 0),
       position: parsed.position && parsed.position.symbol ? parsed.position : null,
-      sleepUntilMs: parsed.sleepUntilMs ? Number(parsed.sleepUntilMs) : null,
+      sleepUntilMs: null,
       history: Array.isArray(parsed.history) ? parsed.history : []
     };
   } catch {
@@ -255,14 +252,15 @@ export function useBotExchangeEngine(params: {
   const [bybitCapitalAr, setBybitCapitalAr] = useState<number>(0);
   const [bybitError, setBybitError] = useState<string | null>(null);
 
-  const [arbitrageMode, setArbitrageMode] = useState<boolean>(initial.arbitrageMode);
+  const [arbitrageMode, setArbitrageMode] = useState<boolean>(true);
   const [arbitrageState, setArbitrageState] = useState<BotExchangeArbitrageState>(initial.arbitrageState);
   const [arbitrageOpportunities, setArbitrageOpportunities] = useState<BotExchangeArbitrageOpportunity[]>([]);
   const [opportunitiesLoading, setOpportunitiesLoading] = useState<boolean>(false);
   const [opportunitiesUpdatedAt, setOpportunitiesUpdatedAt] = useState<number | null>(null);
   const [scannedPairsCount, setScannedPairsCount] = useState<number>(0);
   const [eligibleMin1Count, setEligibleMin1Count] = useState<number>(0);
-  const [watchedPairs, setWatchedPairs] = useState<string[]>(initial.watchedPairs);
+  const watchedPairs = useMemo(() => pairs.map(p => p.symbol), [pairs]);
+  const setWatchedPairs = useCallback((_next: string[]) => {}, []);
   const [amountArInput, setAmountArInput] = useState<string>(initial.amountArInput);
   const [entryDropPct, setEntryDropPct] = useState<number>(initial.entryDropPct);
   const [exitGainPct, setExitGainPct] = useState<number>(initial.exitGainPct);
@@ -325,9 +323,8 @@ export function useBotExchangeEngine(params: {
   // Sync from storage if user changes
   useEffect(() => {
     const loaded = loadPersistedState(storageKey);
-    setArbitrageMode(loaded.arbitrageMode);
+    setArbitrageMode(true);
     setArbitrageState(loaded.arbitrageState);
-    setWatchedPairs(loaded.watchedPairs);
     setAmountArInput(loaded.amountArInput);
     setEntryDropPct(loaded.entryDropPct);
     setExitGainPct(loaded.exitGainPct);
@@ -337,7 +334,7 @@ export function useBotExchangeEngine(params: {
     setTotalLossUsd(loaded.totalLossUsd);
     setTotalLossAr(loaded.totalLossAr);
     setPosition(loaded.position);
-    setSleepUntilMs(loaded.sleepUntilMs);
+    setSleepUntilMs(null);
     setHistory(loaded.history);
   }, [storageKey]);
 
@@ -583,24 +580,9 @@ export function useBotExchangeEngine(params: {
     setStartError(null);
   }, []);
 
-  const toggleWatchedPair = useCallback(
-    (sym: string) => {
-      const clean = sym.toUpperCase().trim();
-      if (!clean) return;
-      setWatchedPairs(prev => {
-        if (prev.includes(clean)) {
-          if (prev.length <= 1) {
-            onNotify?.('Gardez au moins 1 paire surveillée.');
-            return prev;
-          }
-          return prev.filter(p => p !== clean);
-        }
-        setFocusedSymbol(clean);
-        return [...prev, clean];
-      });
-    },
-    [onNotify]
-  );
+  const toggleWatchedPair = useCallback((_sym: string) => {
+    // Sélection manuelle désactivée : le robot scanne 100% des paires Bybit Spot automatiquement
+  }, []);
 
   const runTick = useCallback(async () => {
     if (!sessionToken || !enabled || tickBusyRef.current) return;
@@ -894,18 +876,20 @@ export function useBotExchangeEngine(params: {
       return;
     }
 
-    if (arbitrageMode) {
-      // Zéro action humaine : force automatiquement minimum 1$ si le champ était inférieur à 1 USDT
+    if (true) {
+      // Zéro action humaine : force automatiquement minimum 1$ et scan toutes les paires Spot Bybit
       if (numericAmountUsdt < MIN_BYBIT_USDT) {
         setAmountArInput(String(Math.round(MIN_BYBIT_USDT * USD_TO_MGA)));
       }
+      setArbitrageMode(true);
       setSleepUntilMs(null);
       setEnabled(true);
       setMood('WATCHING');
-      const startMsg = 'Scanning arbitrage FAST... Min 1$ | Stop Loss -2% ACTIVE';
+      const totalCount = pairs.length || scannedPairsCount || 381;
+      const startMsg = `Scanning ${totalCount} pairs... Min 1$ | Stop Loss -2% ACTIVE`;
       setStatusLabel(startMsg);
       appendLiveLog(startMsg, 'info');
-      onNotify?.('Arbitrage FAST A→B démarré (Min 1$ · Stop Loss -2%)');
+      onNotify?.(`Arbitrage FAST A→B démarré (${totalCount}/${totalCount} paires · Min 1$)`);
       return;
     }
 

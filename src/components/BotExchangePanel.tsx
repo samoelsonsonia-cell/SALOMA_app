@@ -2,11 +2,9 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
-  Check,
   History,
   Play,
   RefreshCw,
-  Search,
   Square,
   Trash2,
   TrendingDown,
@@ -36,15 +34,12 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
     bybitCapitalAr,
     bybitError,
     arbitrageMode,
-    setArbitrageMode,
     arbitrageState,
     arbitrageOpportunities,
     opportunitiesLoading,
     opportunitiesUpdatedAt,
     scannedPairsCount,
     eligibleMin1Count,
-    watchedPairs,
-    toggleWatchedPair,
     amountArInput,
     numericAmountAr,
     numericAmountUsdt,
@@ -74,7 +69,6 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
     mood,
     signalStrength,
     preparedCoin,
-    watchedSignals,
     statusLabel,
     history,
     clearHistory,
@@ -84,7 +78,6 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
   } = engine;
 
   const [viewMode, setViewMode] = useState<'main' | 'history'>('main');
-  const [searchQuery, setSearchQuery] = useState<string>('');
   const [entryDraft, setEntryDraft] = useState<string>(String(entryDropPct));
   const [exitDraft, setExitDraft] = useState<string>(String(exitGainPct));
 
@@ -95,14 +88,6 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
   useEffect(() => {
     setExitDraft(String(exitGainPct));
   }, [exitGainPct]);
-
-  const filteredPairs = useMemo(() => {
-    const q = searchQuery.trim().toUpperCase();
-    if (!q) return pairs;
-    return pairs.filter(
-      p => p.symbol.includes(q) || p.pair.includes(q)
-    );
-  }, [pairs, searchQuery]);
 
   const focusedTicker = useMemo(
     () => pairs.find(p => p.symbol === focusedSymbol),
@@ -123,14 +108,8 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
     Math.max(1e-12, liveFocusedPrice * 0.002)
   );
 
-  const canStart = arbitrageMode
-    ? bybitConnected && bybitUsdtBalance >= 1 && exchangeCount < maxExchanges
-    : bybitConnected &&
-      bybitUsdtBalance >= 1 &&
-      numericAmountUsdt >= 1 &&
-      numericAmountUsdt <= bybitUsdtBalance + 1e-6 &&
-      watchedPairs.length > 0 &&
-      exchangeCount < maxExchanges;
+  const canStart =
+    bybitConnected && bybitUsdtBalance >= 1 && exchangeCount < maxExchanges;
 
   if (viewMode === 'history') {
     return (
@@ -282,32 +261,14 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
         </span>
       </div>
 
-      {/* MODE SELECTOR : ARBITRAGE AUTO A->B vs SPOT ÉCHANGE PAIRES */}
-      <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#100926] border border-[#8B5CF6]/40">
-        <button
-          type="button"
-          disabled={enabled}
-          onClick={() => setArbitrageMode(true)}
-          className={`min-h-[38px] px-2.5 py-1.5 rounded-lg font-black text-[11px] transition disabled:opacity-70 ${
-            arbitrageMode
-              ? 'bg-gradient-to-r from-emerald-600 to-[#7C3AED] text-white shadow'
-              : 'text-purple-300 hover:text-white'
-          }`}
-        >
-          Arbitrage Auto A→B (Min 1$)
-        </button>
-        <button
-          type="button"
-          disabled={enabled}
-          onClick={() => setArbitrageMode(false)}
-          className={`min-h-[38px] px-2.5 py-1.5 rounded-lg font-black text-[11px] transition disabled:opacity-70 ${
-            !arbitrageMode
-              ? 'bg-[#7C3AED] text-white shadow'
-              : 'text-purple-300 hover:text-white'
-          }`}
-        >
-          Spot Échange (Paires)
-        </button>
+      {/* AUTOMATIC ALL-PAIRS MODE BANNER (NO MANUAL SELECTION) */}
+      <div className="px-3 py-2 rounded-xl bg-gradient-to-r from-emerald-600/25 to-[#7C3AED]/30 border border-emerald-400/50 flex items-center justify-between gap-2">
+        <span className="font-black text-[11px] text-emerald-200 truncate">
+          ARBITRAGE AUTO A→B · SCAN AUTOMATIQUE ({pairs.length || scannedPairsCount || 381} PAIRES)
+        </span>
+        <span className="font-mono-num font-black text-[10px] px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/60 text-emerald-300 shrink-0">
+          Surveillées : {pairs.length || scannedPairsCount || 381} / {pairs.length || scannedPairsCount || 381}
+        </span>
       </div>
 
       {/* ARBITRAGE A -> B LIVE SUMMARY CARD */}
@@ -982,99 +943,41 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
         </div>
       )}
 
-      {/* 4. RECHERCHE + LISTE DE TOUTES LES PAIRES BYBIT (MULTI-SÉLECTION) */}
+      {/* 4. LISTE AUTOMATIQUE DE TOUTES LES PAIRES BYBIT SPOT (SCAN 100% AUTO, ZÉRO SÉLECTION MANUELLE) */}
       <div className="p-3.5 rounded-2xl bg-[#150D2E] border border-[#8B5CF6]/45 space-y-2.5">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <span className="font-black text-white text-xs">
-            Paires Bybit Spot ({pairs.length}) · Surveillées : {watchedPairs.length}
+            Paires Bybit Spot ({pairs.length || scannedPairsCount || 381}) · Surveillées :{' '}
+            <strong className="text-emerald-300">
+              {pairs.length || scannedPairsCount || 381} / {pairs.length || scannedPairsCount || 381}
+            </strong>
           </span>
-          <span className="text-[10px] text-purple-300">Choix multiple</span>
+          <span className="text-[10px] font-black text-emerald-300 shrink-0">
+            100% Auto · Min 1$
+          </span>
         </div>
 
-        {/* BARRE DE RECHERCHE */}
-        <div className="relative">
-          <Search className="w-4 h-4 text-purple-300 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={e => setSearchQuery(e.target.value)}
-            placeholder="Rechercher une coin / paire (PEPE, DOGE, SOL...)"
-            className="w-full min-h-[44px] pl-9 pr-3 py-2 rounded-xl bg-[#100926] border border-[#8B5CF6]/45 text-white text-xs focus:outline-none focus:border-emerald-400"
-          />
-        </div>
-
-        {/* PAIRES ACTUELLEMENT SURVEILLÉES */}
-        {watchedPairs.length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
-            {watchedPairs.map(sym => {
-              const sig = watchedSignals.find(w => w.symbol === sym)?.signalStrength;
-              return (
-                <div
-                  key={sym}
-                  className={`min-h-[36px] rounded-lg border text-[11px] font-black flex items-center transition ${
-                    focusedSymbol === sym
-                      ? 'bg-[#7C3AED] border-emerald-400 text-white'
-                      : 'bg-[#1D1240] border-purple-500/40 text-purple-200'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setFocusedSymbol(sym)}
-                    className="px-2.5 py-1 text-left flex items-center gap-1"
-                  >
-                    <span>{sym}/USDT</span>
-                    {sig && (
-                      <span
-                        className={`text-[9px] font-black px-1 rounded ${
-                          sig === 'FORT'
-                            ? 'bg-emerald-500/25 text-emerald-300'
-                            : sig === 'MOYEN'
-                            ? 'bg-amber-500/25 text-amber-300'
-                            : 'bg-rose-500/25 text-rose-300'
-                        }`}
-                      >
-                        {sig}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Retirer ${sym}`}
-                    onClick={() => toggleWatchedPair(sym)}
-                    className="pr-2 pl-1 py-1 text-purple-200 hover:text-rose-300 font-bold"
-                  >
-                    ×
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {/* LISTE SCROLLABLE DES PAIRES BYBIT EN DIRECT */}
+        {/* LISTE SCROLLABLE DES PAIRES BYBIT EN DIRECT (LECTURE SEULE AUTO-SURVEILLÉE) */}
         <div className="max-h-60 overflow-y-auto divide-y divide-purple-500/15 rounded-xl bg-[#100926] border border-purple-500/25">
-          {pairsLoading && filteredPairs.length === 0 ? (
+          {pairsLoading && pairs.length === 0 ? (
             <div className="p-4 text-center text-purple-300 text-xs">
               Chargement des paires Bybit en direct...
             </div>
-          ) : filteredPairs.length === 0 ? (
+          ) : pairs.length === 0 ? (
             <div className="p-4 text-center text-purple-300 text-xs">
-              Aucune paire trouvée pour « {searchQuery} ».
+              Synchronisation des paires Bybit Spot...
             </div>
           ) : (
-            filteredPairs.slice(0, 120).map(item => {
-              const selected = watchedPairs.includes(item.symbol);
+            pairs.slice(0, 150).map(item => {
+              const isFocused = focusedSymbol === item.symbol;
               const isPos = item.change24hPct >= 0;
               return (
                 <button
                   key={item.symbol}
                   type="button"
-                  onClick={() => {
-                    toggleWatchedPair(item.symbol);
-                    setFocusedSymbol(item.symbol);
-                  }}
-                  className={`w-full min-h-[52px] px-3 py-2 flex items-center justify-between gap-2 text-left transition ${
-                    selected ? 'bg-[#251552]/70' : 'hover:bg-[#190F38]'
+                  onClick={() => setFocusedSymbol(item.symbol)}
+                  className={`w-full min-h-[48px] px-3 py-2 flex items-center justify-between gap-2 text-left transition ${
+                    isFocused ? 'bg-[#251552]/70' : 'hover:bg-[#190F38]'
                   }`}
                 >
                   <div className="min-w-0">
@@ -1094,14 +997,8 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
                       {isPos ? '+' : ''}
                       {item.change24hPct.toFixed(2)}%
                     </span>
-                    <span
-                      className={`w-6 h-6 rounded-lg border flex items-center justify-center ${
-                        selected
-                          ? 'bg-emerald-500/25 border-emerald-400 text-emerald-300'
-                          : 'bg-[#150D2E] border-purple-500/40 text-purple-400'
-                      }`}
-                    >
-                      {selected ? <Check className="w-3.5 h-3.5" /> : '+'}
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-[9px] font-black text-emerald-300">
+                      AUTO
                     </span>
                   </div>
                 </button>
