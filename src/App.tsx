@@ -76,6 +76,8 @@ import {
 } from './hooks/useBot3Engine.ts';
 import { BotExchangePanel } from './components/BotExchangePanel.tsx';
 import { useBotExchangeEngine } from './hooks/useBotExchangeEngine.ts';
+import { ManualTradeExchangePanel } from './components/ManualTradeExchangePanel.tsx';
+import { useManualTradeExchange } from './hooks/useManualTradeExchange.ts';
 import {
   Coin,
   BackendPublicCoin,
@@ -1866,7 +1868,7 @@ export default function App() {
   // --- TRADING STATE & ACTIONS (APPWRITE) ---
   const LEVERAGE_PRESETS = [1, 5, 10, 25, 50, 100] as const;
   const [tradeStrategyChoice, setTradeStrategyChoice] = useState<'MANUEL' | 'BOT'>('MANUEL');
-  const [tradingModeType, setTradingModeType] = useState<'SPOT' | 'LEVIER'>('LEVIER');
+  const [tradingModeType, setTradingModeType] = useState<'SPOT' | 'LEVIER' | 'ECHANGE'>('LEVIER');
   const [selectedTimeframe, setSelectedTimeframe] = useState<'1m' | '5m' | '15m' | '1h' | '4h' | '1D'>('1m');
   const [leverageInput, setLeverageInput] = useState<string>('5');
   const [tradeAmountCurrency, setTradeAmountCurrency] = useState<string>('ARIARY');
@@ -1923,6 +1925,16 @@ export default function App() {
   const botExchangeEngine = useBotExchangeEngine({
     sessionToken,
     userId: userRow?.user_id || userRow?.$id || null,
+    onNotify: showToast
+  });
+
+  const manualTradeExchange = useManualTradeExchange({
+    sessionToken,
+    userId: userRow?.user_id || userRow?.$id || null,
+    active:
+      activeTab === 'trading' &&
+      tradeStrategyChoice === 'MANUEL' &&
+      tradingModeType === 'ECHANGE',
     onNotify: showToast
   });
 
@@ -6133,15 +6145,16 @@ export default function App() {
                ======================================================== */}
             {activeTab === 'trading' && (
               <div className="space-y-3">
-                {renderCoinSearchDropdown(
-                  selectedCoin,
-                  isCoinDropdownOpen,
-                  setIsCoinDropdownOpen,
-                  coinSearchTerm,
-                  setCoinSearchTerm,
-                  filteredCoinsDropdown,
-                  c => setSelectedCoinId(c.id)
-                )}
+                {!(tradeStrategyChoice === 'MANUEL' && tradingModeType === 'ECHANGE') &&
+                  renderCoinSearchDropdown(
+                    selectedCoin,
+                    isCoinDropdownOpen,
+                    setIsCoinDropdownOpen,
+                    coinSearchTerm,
+                    setCoinSearchTerm,
+                    filteredCoinsDropdown,
+                    c => setSelectedCoinId(c.id)
+                  )}
 
                 {/* 2 CHOIX DE STRATÉGIE : MANUEL VS AUTO BOT */}
                 <div className="grid grid-cols-2 gap-1.5 bg-[#190E38] p-1 rounded-2xl border border-[#8B5CF6]/45">
@@ -6172,6 +6185,8 @@ export default function App() {
                 </div>
 
                 {/* 1. BOUGIE LIVE */}
+                {!(tradeStrategyChoice === 'MANUEL' && tradingModeType === 'ECHANGE') && (
+                <>
                 <div className="p-3 rounded-2xl bg-[#1D1240] border-2 border-[#8B5CF6]/50 space-y-2">
                   <div className="flex justify-between items-center">
                     <span className="font-black text-sm text-white">{selectedCoin.symbol}/USDT</span>
@@ -6281,40 +6296,67 @@ export default function App() {
                     </span>
                   </div>
                 </div>
+                </>
+                )}
 
                 {/* ====================================================
-                    MODE A : MANUEL STRATÉGIE (SPOT + LEVIER)
+                    MODE A : MANUEL STRATÉGIE (SPOT + TRADE ÉCHANGE + LEVIER)
                    ==================================================== */}
                 {tradeStrategyChoice === 'MANUEL' && (
                   <>
-                    <div className="flex items-center gap-2 bg-[#190E38] p-1 rounded-xl border border-purple-500/30">
+                    <div className="grid grid-cols-3 gap-1.5 bg-[#190E38] p-1 rounded-xl border border-purple-500/30">
                       <button
+                        type="button"
                         onClick={() => {
                           setTradingModeType('SPOT');
                           setSpotUnavailableNotice(null);
                         }}
-                        className={`flex-1 py-2 rounded-lg text-xs font-bold transition ${
+                        className={`py-2 px-1 rounded-lg text-[11px] font-bold transition truncate ${
                           tradingModeType === 'SPOT'
                             ? 'bg-emerald-600/40 border border-emerald-500/50 text-emerald-300 shadow'
                             : 'text-purple-300 hover:text-white'
                         }`}
                       >
-                        SPOT (Varotra mivantana)
+                        SPOT
                       </button>
                       <button
+                        type="button"
+                        onClick={() => {
+                          setTradingModeType('ECHANGE');
+                          setSpotUnavailableNotice(null);
+                        }}
+                        className={`py-2 px-1 rounded-lg text-[11px] font-black transition truncate ${
+                          tradingModeType === 'ECHANGE'
+                            ? 'bg-gradient-to-r from-emerald-600 to-[#7C3AED] border border-emerald-300/60 text-white shadow'
+                            : 'text-purple-300 hover:text-white'
+                        }`}
+                      >
+                        TRADE ÉCHANGE
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => {
                           setTradingModeType('LEVIER');
                           setSpotUnavailableNotice(null);
                         }}
-                        className={`flex-1 py-2 rounded-lg text-xs font-bold transition ${
+                        className={`py-2 px-1 rounded-lg text-[11px] font-bold transition truncate ${
                           tradingModeType === 'LEVIER'
                             ? 'bg-[#7C3AED] border border-purple-300 text-white shadow-[0_0_15px_rgba(124,58,237,0.5)]'
                             : 'text-purple-300 hover:text-white'
                         }`}
                       >
-                        LEVIER (x1 à x100)
+                        LEVIER (x1-100)
                       </button>
                     </div>
+
+                    {tradingModeType === 'ECHANGE' ? (
+                      <ManualTradeExchangePanel
+                        engine={manualTradeExchange}
+                        formatCoinPrice={formatCoinPrice}
+                        onReturnToSpot={() => setTradingModeType('SPOT')}
+                      />
+                    ) : (
+                    <>
 
                     {/* 3. BOUTONS BUY / SELL CÔTE À CÔTE (GAUCHE = BUY, DROITE = SELL) */}
                     <div className="p-3.5 rounded-2xl bg-[#1D1240] border-2 border-[#8B5CF6]/60 space-y-3">
@@ -6733,6 +6775,8 @@ export default function App() {
                         </div>
                       )}
                     </div>
+                    </>
+                    )}
                   </>
                 )}
 
@@ -7004,6 +7048,8 @@ export default function App() {
                 )}
 
                 {/* 4. CARNET D'ORDRES */}
+                {!(tradeStrategyChoice === 'MANUEL' && tradingModeType === 'ECHANGE') && (
+                <>
                 <div className="p-3 rounded-2xl bg-[#190F38] border border-[#8B5CF6]/45 space-y-2">
                   <div className="flex justify-between items-center text-[11px] font-black text-white">
                     <span className="flex items-center gap-1.5">
@@ -7162,6 +7208,8 @@ export default function App() {
                     </div>
                   )}
                 </div>
+                </>
+                )}
               </div>
             )}
 
