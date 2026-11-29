@@ -622,6 +622,7 @@ export function useBotExchangeEngine(params: {
           opportunities?: BotExchangeArbitrageOpportunity[];
           openPositionTelemetry?: BotExchangeOpenPositionTelemetry | null;
           liveLog?: string;
+          rejectionLog?: string | null;
           tradeLog?: BotExchangeHistoryEntry;
         }>('/api/bot-exchange/arbitrage-tick', {
           method: 'POST',
@@ -681,18 +682,22 @@ export function useBotExchangeEngine(params: {
           );
         }
         const nextStatus =
-          res.statusLabel || 'Scanning arbitrage FAST... Min 1$ | Stop Loss -2% ACTIVE';
+          res.statusLabel ||
+          `Scanning ${res.scannedCount || pairs.length || 381} pairs | A: -3% in 3H | B: +2% in 5H | Min 1$`;
         setStatusLabel(nextStatus);
         const logText = res.liveLog || nextStatus;
         const logLevel: BotExchangeLiveLogItem['level'] =
           /stop loss/i.test(logText)
             ? 'sl'
-            : /turbulent|bad signal|exit/i.test(logText)
+            : /turbulent|bad signal|exit|rejected/i.test(logText)
             ? 'warn'
-            : /found|loop|profit secured/i.test(logText)
+            : /found|loop #|repeating|profit secured/i.test(logText)
             ? 'success'
             : 'info';
         appendLiveLog(logText, logLevel);
+        if (res.rejectionLog) {
+          appendLiveLog(res.rejectionLog, 'warn');
+        }
 
         setSleepUntilMs(null);
         if (typeof res.exchangeCount === 'number') setExchangeCount(res.exchangeCount);
@@ -886,10 +891,10 @@ export function useBotExchangeEngine(params: {
       setEnabled(true);
       setMood('WATCHING');
       const totalCount = pairs.length || scannedPairsCount || 381;
-      const startMsg = `Scanning ${totalCount} pairs... Min 1$ | Stop Loss -2% ACTIVE`;
+      const startMsg = `Scanning ${totalCount} pairs | A: -3% in 3H | B: +2% in 5H | Min 1$`;
       setStatusLabel(startMsg);
       appendLiveLog(startMsg, 'info');
-      onNotify?.(`Arbitrage FAST A→B démarré (${totalCount}/${totalCount} paires · Min 1$)`);
+      onNotify?.(`Arbitrage A→B démarré (${totalCount}/${totalCount} paires · 3H/5H · Min 1$)`);
       return;
     }
 

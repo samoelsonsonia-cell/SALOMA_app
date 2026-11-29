@@ -8192,35 +8192,84 @@ export function createSalomaApiApp() {
     return null;
   }
 
+  interface ArbitrageRejectionCounts {
+    noVolume: number;
+    noLiquidity: number;
+    fakePrice: number;
+    minOver1: number;
+  }
+
+  function formatArbitrageRejectionReason(counts: ArbitrageRejectionCounts): string | null {
+    const parts: string[] = [];
+    if (counts.noVolume > 0) parts.push(`No volume (${counts.noVolume})`);
+    if (counts.noLiquidity > 0) parts.push(`No liquidity (${counts.noLiquidity})`);
+    if (counts.fakePrice > 0) parts.push(`Fake price (${counts.fakePrice})`);
+    if (counts.minOver1 > 0) parts.push(`Min > 1$ (${counts.minOver1})`);
+    return parts.length > 0 ? `Rejected: ${parts.join(' / ')}` : null;
+  }
+
   async function evaluateArbitrageCoin(
     ticker: BotExchangePairRow,
     rule: BybitSpotInstrumentRule,
     entryDropPct: number,
-    exitGainPct: number
+    exitGainPct: number,
+    rejections?: ArbitrageRejectionCounts
   ): Promise<ArbitrageEvaluatedCoin | null> {
-    if (ticker.turnover24h < 100_000 || ticker.price <= 0) return null;
+    // Critère 4 : Minimum <= 1$ ALWAYS
+    if (rule.minOrderAmt > 1.0) {
+      if (rejections) rejections.minOver1 += 1;
+      return null;
+    }
+    // Critère 3 : Prix réel > 0
+    if (ticker.price <= 0) {
+      if (rejections) rejections.fakePrice += 1;
+      return null;
+    }
+    // Critère 1 : Volume réel suffisant pour trader 1$
+    if (ticker.turnover24h < 5_000) {
+      if (rejections) rejections.noVolume += 1;
+      return null;
+    }
+
+    // Fenêtres strictes : 20 bougies de 15m = 5 Heures (5H) ; les 12 dernières = 3 Heures (3H). JAMAIS 1 minute.
     const [candles, orderbook] = await Promise.all([
-      fetchRealBybitCandlesStrict(ticker.symbol, '1', 24),
+      fetchRealBybitCandlesStrict(ticker.symbol, '15', 20),
       fetchRealBybitOrderbook(ticker.symbol)
     ]);
-    if (!candles || candles.length < 10 || !orderbook || !orderbook.isRealLiquid) return null;
 
-    // Vérifier prix Spot réel vs ticker / prix implicite (si écart > 0.3%, REJETER)
+    if (!orderbook || !orderbook.isRealLiquid || orderbook.spreadPct > 0.3) {
+      if (rejections) rejections.noLiquidity += 1;
+      return null;
+    }
+
+    // Vérifier prix Spot réel vs ticker (si écart > 0.3% -> faux prix)
     const tickerMidDiffPct =
       orderbook.midPrice > 0
         ? Math.abs((ticker.price - orderbook.midPrice) / orderbook.midPrice) * 100
         : 99;
-    if (tickerMidDiffPct > 0.3 || orderbook.spreadPct > 0.3) return null;
+    if (tickerMidDiffPct > 0.3) {
+      if (rejections) rejections.fakePrice += 1;
+      return null;
+    }
 
-    const recent = candles.slice(-16);
-    const last = recent[recent.length - 1];
-    const prev = recent[recent.length - 2] || last;
-    const prev3 = recent[Math.max(0, recent.length - 4)] || recent[0];
+    if (!candles || candles.length < 10) {
+      if (rejections) rejections.noVolume += 1;
+      return null;
+    }
 
-    // Anti wash-trading: au moins 5 bougies fermées sur les 10 dernières doivent avoir un volume > 0
-    const closedRecent = recent.slice(-11, -1);
+    const bars5H = candles.slice(-20); // 20 × 15m = 5H
+    const bars3H = candles.slice(-12); // 12 × 15m = 3H
+    const last = bars5H[bars5H.length - 1];
+    const prev = bars5H[bars5H.length - 2] || last;
+    const prev3 = bars5H[Math.max(0, bars5H.length - 4)] || bars5H[0];
+
+    // Critère 1 (Volume) : vérifier volume réel actif (pas de wash trading / volume mort)
+    const closedRecent = bars5H.slice(-11, -1);
     const nonZeroVolCandles = closedRecent.filter(c => c.volume > 0).length;
-    if (nonZeroVolCandles < 5) return null;
+    if (nonZeroVolCandles < 3) {
+      if (rejections) rejections.noVolume += 1;
+      return null;
+    }
 
     const priorForVol = closedRecent.slice(0, Math.max(1, closedRecent.length - 1));
     const avgVol =
@@ -8229,56 +8278,53 @@ export function createSalomaApiApp() {
         : Math.max(prev.volume, last.volume);
     const recentVol = Math.max(last.volume, prev.volume);
     const volumeRatio = avgVol > 0 ? Number((recentVol / avgVol).toFixed(2)) : 1;
-    if (volumeRatio < 0.25) return null;
+    const recentUsdtVolume = recentVol * orderbook.midPrice;
+    if (recentUsdtVolume < 1 || volumeRatio < 0.15) {
+      if (rejections) rejections.noVolume += 1;
+      return null;
+    }
 
-    const recentHigh = Math.max(...recent.map(c => c.high));
-    const recentLow = Math.min(...recent.map(c => c.low));
-    const klineDrop = recentHigh > 0 ? ((last.close - recentHigh) / recentHigh) * 100 : 0;
+    // Coin A : baisse >= -3% sur les 3 dernières heures (3H)
+    const high3H = Math.max(...bars3H.map(c => c.high));
     const dropFromHighPct = Number(
-      (ticker.change24hPct < 0 ? Math.min(klineDrop, ticker.change24hPct) : klineDrop).toFixed(2)
+      (high3H > 0 ? ((orderbook.midPrice - high3H) / high3H) * 100 : 0).toFixed(2)
     );
-    const klineRise = recentLow > 0 ? ((last.close - recentLow) / recentLow) * 100 : 0;
+
+    // Coin B : hausse >= +2% sur les 5 dernières heures (5H)
+    const low5H = Math.min(...bars5H.map(c => c.low));
     const riseFromLowPct = Number(
-      (ticker.change24hPct > 0 ? Math.max(klineRise, ticker.change24hPct) : klineRise).toFixed(2)
+      (low5H > 0 ? ((orderbook.midPrice - low5H) / low5H) * 100 : 0).toFixed(2)
     );
+
     const shortMomentumPct = Number(
-      (prev3.close > 0 ? ((last.close - prev3.close) / prev3.close) * 100 : 0).toFixed(2)
+      (prev3.close > 0 ? ((orderbook.midPrice - prev3.close) / prev3.close) * 100 : 0).toFixed(2)
     );
 
     const lastBarRangePct = last.close > 0 ? ((last.high - last.low) / last.close) * 100 : 99;
     const stepMovePct = prev.close > 0 ? ((last.close - prev.close) / prev.close) * 100 : 0;
-    const isFallingKnife =
-      last.close < last.open && last.close < prev.close && prev.close < prev3.close && stepMovePct < -1.2;
 
+    // Sortie uniquement en cas de turbulence / chaos marché
     let turbulenceReason: string | null = null;
     if (orderbook.spreadPct > 0.3) turbulenceReason = 'Spread > 0.30%';
     else if (lastBarRangePct > 6.5) turbulenceReason = 'Saut violent de bougie';
-    else if (Math.abs(stepMovePct) > 3.8) turbulenceReason = 'Mouvement erratique';
-    else if (isFallingKnife) turbulenceReason = 'Chute continue';
-    else if (volumeRatio < 0.25) turbulenceReason = 'Volume en chute';
+    else if (Math.abs(stepMovePct) > 4.0) turbulenceReason = 'Mouvement erratique';
+    else if (volumeRatio < 0.15) turbulenceReason = 'Volume en chute';
 
     const isTurbulent = Boolean(turbulenceReason);
 
-    const isValidA =
-      !isTurbulent &&
-      dropFromHighPct <= entryDropPct &&
-      volumeRatio >= 0.35;
-
-    const isValidB =
-      !isTurbulent &&
-      riseFromLowPct >= exitGainPct &&
-      shortMomentumPct >= -0.2 &&
-      volumeRatio >= 0.35;
+    // UNIQUEMENT les 4 critères (Volume, Liquidité, Prix réel, Min <= 1$) + fenêtre 3H/5H — AUCUNE confirmation supplémentaire
+    const isValidA = !isTurbulent && dropFromHighPct <= entryDropPct;
+    const isValidB = !isTurbulent && riseFromLowPct >= exitGainPct;
 
     const scoreA =
-      Math.min(50, Math.abs(dropFromHighPct) * 8) +
-      Math.min(25, volumeRatio * 12) +
+      Math.min(55, Math.abs(dropFromHighPct) * 8) +
+      Math.min(20, volumeRatio * 10) +
       Math.max(0, 25 - orderbook.spreadPct * 50);
 
     const scoreB =
-      Math.min(45, riseFromLowPct * 7) +
-      Math.min(30, Math.max(0, shortMomentumPct) * 20) +
-      Math.min(25, volumeRatio * 10);
+      Math.min(55, riseFromLowPct * 7) +
+      Math.min(20, volumeRatio * 10) +
+      Math.max(0, 25 - orderbook.spreadPct * 50);
 
     return {
       symbol: ticker.symbol,
@@ -8299,7 +8345,7 @@ export function createSalomaApiApp() {
       scoreB: Number(scoreB.toFixed(2)),
       rule,
       orderbook,
-      candles
+      candles: bars5H
     };
   }
 
@@ -8321,8 +8367,7 @@ export function createSalomaApiApp() {
     const spotFeeTotalPct = usesDirectSpotPair ? 0.1 : 0.2;
     const grossEdgePct =
       Math.abs(coinA.dropFromHighPct) * 0.45 +
-      Math.max(0, coinB.riseFromLowPct) * 0.45 +
-      Math.max(0, coinB.shortMomentumPct) * 0.35;
+      Math.max(0, coinB.riseFromLowPct) * 0.45;
     return Number((grossEdgePct - spotFeeTotalPct - combinedSpreadPct).toFixed(2));
   }
 
@@ -8381,8 +8426,8 @@ export function createSalomaApiApp() {
     const poolB = [
       ...cleanList.filter(c => c.isValidB).sort((a, b) => b.scoreB - a.scoreB),
       ...cleanList
-        .filter(c => !c.isValidB && c.riseFromLowPct > 0 && c.shortMomentumPct >= -0.05)
-        .sort((a, b) => b.riseFromLowPct - a.riseFromLowPct || b.shortMomentumPct - a.shortMomentumPct)
+        .filter(c => !c.isValidB && c.riseFromLowPct > 0)
+        .sort((a, b) => b.riseFromLowPct - a.riseFromLowPct || b.volumeRatio - a.volumeRatio)
     ].slice(0, 6);
 
     const nowMs = Date.now();
@@ -8494,31 +8539,50 @@ export function createSalomaApiApp() {
         return;
       }
 
+      const rejections: ArbitrageRejectionCounts = {
+        noVolume: 0,
+        noLiquidity: 0,
+        fakePrice: 0,
+        minOver1: 0
+      };
+
       const eligibleTickers = market.pairs.filter(p => {
-        if (arbitrageExcludedHighMinCoins.has(p.symbol)) return false;
+        if (arbitrageExcludedHighMinCoins.has(p.symbol)) {
+          rejections.minOver1 += 1;
+          return false;
+        }
         const rule = instrumentsMap.get(p.symbol);
-        return Boolean(rule && rule.minOrderAmt <= 1.0 && p.turnover24h >= 100_000 && p.price > 0);
+        if (!rule || rule.minOrderAmt > 1.0) {
+          rejections.minOver1 += 1;
+          return false;
+        }
+        if (p.price <= 0) {
+          rejections.fakePrice += 1;
+          return false;
+        }
+        if (p.turnover24h < 5_000) {
+          rejections.noVolume += 1;
+          return false;
+        }
+        return true;
       });
 
       const candidatesARaw = eligibleTickers
-        .filter(p => p.change24hPct <= -0.5)
+        .filter(p => p.change24hPct <= 0)
         .sort((a, b) => a.change24hPct - b.change24hPct || b.turnover24h - a.turnover24h)
         .slice(0, 16);
-      const fallbackTopA = eligibleTickers
-        .filter(p => !candidatesARaw.some(c => c.symbol === p.symbol))
-        .slice(0, 6);
-
       const candidatesBRaw = eligibleTickers
-        .filter(p => p.change24hPct >= 0.5)
+        .filter(p => p.change24hPct >= 0)
         .sort((a, b) => b.change24hPct - a.change24hPct || b.turnover24h - a.turnover24h)
         .slice(0, 16);
-      const fallbackTopB = eligibleTickers
-        .filter(p => !candidatesBRaw.some(c => c.symbol === p.symbol))
-        .slice(0, 6);
+      const highVolMovers = eligibleTickers
+        .slice()
+        .sort((a, b) => b.turnover24h - a.turnover24h)
+        .slice(0, 12);
 
       const symbolsToEvaluate = new Map<string, BotExchangePairRow>();
-      for (const t of [...candidatesARaw, ...fallbackTopA, ...candidatesBRaw, ...fallbackTopB]) {
-        if (symbolsToEvaluate.size >= 40) break;
+      for (const t of [...candidatesARaw, ...candidatesBRaw, ...highVolMovers]) {
+        if (symbolsToEvaluate.size >= 44) break;
         symbolsToEvaluate.set(t.symbol, t);
       }
 
@@ -8527,7 +8591,7 @@ export function createSalomaApiApp() {
           Array.from(symbolsToEvaluate.values()).map(async ticker => {
             const rule = instrumentsMap.get(ticker.symbol);
             if (!rule) return null;
-            return evaluateArbitrageCoin(ticker, rule, entryDropPct, exitGainPct);
+            return evaluateArbitrageCoin(ticker, rule, entryDropPct, exitGainPct, rejections);
           })
         )
       ).filter((item): item is ArbitrageEvaluatedCoin => item !== null);
@@ -8539,6 +8603,7 @@ export function createSalomaApiApp() {
         source: 'bybit_spot',
         scannedCount: market.pairs.length,
         eligibleMin1Count: eligibleTickers.length,
+        rejectionLog: formatArbitrageRejectionReason(rejections),
         opportunities,
         updatedAt: new Date().toISOString()
       });
@@ -8653,8 +8718,8 @@ export function createSalomaApiApp() {
           enabled: true,
           action: 'SCAN',
           mood: 'WATCHING',
-          statusLabel: 'Scanning arbitrage FAST... Min 1$ | Stop Loss -2% ACTIVE',
-          liveLog: 'Scanning arbitrage FAST... Min 1$ | Stop Loss -2% ACTIVE',
+          statusLabel: 'Scanning 381 pairs | A: -3% in 3H | B: +2% in 5H | Min 1$',
+          liveLog: 'Scanning 381 pairs | A: -3% in 3H | B: +2% in 5H | Min 1$',
           signalStrength: 'FAIBLE',
           exchangeCount,
           sleepUntilMs: null,
@@ -8665,31 +8730,52 @@ export function createSalomaApiApp() {
         return;
       }
 
+      const tickRejections: ArbitrageRejectionCounts = {
+        noVolume: 0,
+        noLiquidity: 0,
+        fakePrice: 0,
+        minOver1: 0
+      };
+
       // Pré-filtrer uniquement les paires réelles dont le minimum Bybit <= 1$
       const eligibleTickers = market.pairs.filter(p => {
-        if (arbitrageExcludedHighMinCoins.has(p.symbol)) return false;
+        if (arbitrageExcludedHighMinCoins.has(p.symbol)) {
+          tickRejections.minOver1 += 1;
+          return false;
+        }
         const rule = instrumentsMap.get(p.symbol);
-        return Boolean(rule && rule.minOrderAmt <= 1.0 && p.turnover24h >= 100_000 && p.price > 0);
+        if (!rule || rule.minOrderAmt > 1.0) {
+          tickRejections.minOver1 += 1;
+          return false;
+        }
+        if (p.price <= 0) {
+          tickRejections.fakePrice += 1;
+          return false;
+        }
+        if (p.turnover24h < 5_000) {
+          tickRejections.noVolume += 1;
+          return false;
+        }
+        return true;
       });
 
       const tickerMap = new Map(eligibleTickers.map(p => [p.symbol, p]));
 
-      // Sélectionner candidats A (-3% ou plus grosse baisse liquide) et B (+2% ou plus forte hausse liquide) parmi TOUTES les paires
+      // Sélectionner candidats sur les 381 paires pour détecter -3% (3H) et +2% (5H) sans filtre 24h restrictif
       const candidatesARaw = eligibleTickers
-        .filter(p => p.change24hPct <= -0.5)
+        .filter(p => p.change24hPct <= 0)
         .sort((a, b) => a.change24hPct - b.change24hPct || b.turnover24h - a.turnover24h)
-        .slice(0, 18);
-      const fallbackTopA = eligibleTickers
-        .filter(p => !candidatesARaw.some(c => c.symbol === p.symbol))
-        .slice(0, 6);
+        .slice(0, 16);
 
       const candidatesBRaw = eligibleTickers
-        .filter(p => p.change24hPct >= 0.5)
+        .filter(p => p.change24hPct >= 0)
         .sort((a, b) => b.change24hPct - a.change24hPct || b.turnover24h - a.turnover24h)
-        .slice(0, 18);
-      const fallbackTopB = eligibleTickers
-        .filter(p => !candidatesBRaw.some(c => c.symbol === p.symbol))
-        .slice(0, 6);
+        .slice(0, 16);
+
+      const highVolMovers = eligibleTickers
+        .slice()
+        .sort((a, b) => b.turnover24h - a.turnover24h)
+        .slice(0, 12);
 
       const activeSymbols = new Set<string>();
       if (prevArbState.coinA?.symbol) activeSymbols.add(prevArbState.coinA.symbol);
@@ -8700,7 +8786,7 @@ export function createSalomaApiApp() {
         const t = market.pairs.find(p => p.symbol === s);
         if (t) symbolsToEvaluate.set(s, t);
       }
-      for (const t of [...candidatesARaw, ...fallbackTopA, ...candidatesBRaw, ...fallbackTopB]) {
+      for (const t of [...candidatesARaw, ...candidatesBRaw, ...highVolMovers]) {
         if (symbolsToEvaluate.size >= 44) break;
         symbolsToEvaluate.set(t.symbol, t);
       }
@@ -8717,10 +8803,12 @@ export function createSalomaApiApp() {
               baseDecimals: 4,
               quoteDecimals: 2
             };
-            return evaluateArbitrageCoin(ticker, rule, entryDropPct, exitGainPct);
+            return evaluateArbitrageCoin(ticker, rule, entryDropPct, exitGainPct, tickRejections);
           })
         )
       ).filter((item): item is ArbitrageEvaluatedCoin => item !== null);
+
+      const rejectionSummary = formatArbitrageRejectionReason(tickRejections);
 
       const evalMap = new Map(evaluatedList.map(e => [e.symbol, e]));
 
@@ -8978,6 +9066,7 @@ export function createSalomaApiApp() {
           openPositionTelemetry,
           scannedCount: market.pairs.length,
           eligibleMin1Count: eligibleTickers.length,
+          rejectionLog: rejectionSummary,
           opportunities: syncedOpps
         });
       };
@@ -9038,9 +9127,9 @@ export function createSalomaApiApp() {
           });
         }
 
-        // 1B. Coin B devient turbulente / reverse / chute de volume -> Auto-Switch rapide vers autre Coin B (+2% confirmé)
-        const bTurbulentOrWeak = !evalB || evalB.isTurbulent || evalB.shortMomentumPct < -0.2 || evalB.volumeRatio < 0.8;
-        if (bTurbulentOrWeak) {
+        // 1B. Sortie UNIQUEMENT si Coin B devient turbulente / volume s'effondre / signal chaotique
+        const bTurbulent = !evalB || evalB.isTurbulent;
+        if (bTurbulent) {
           const sellB = await trySellSpotAll(activeB.symbol, activeB.qty);
           exchangeCount += 1;
           if (sellB.ok) await waitSpotSettle(90);
@@ -9060,8 +9149,8 @@ export function createSalomaApiApp() {
                   enabled: true,
                   action: 'SWITCH_B',
                   mood: 'EXCHANGE',
-                  statusLabel: `Coin B turbulent, switching fast to new Coin B: ${replacementB.symbol} +2%...`,
-                  liveLog: `Coin B turbulent (${activeB.symbol}), switching fast to ${replacementB.symbol} +2%`,
+                  statusLabel: `Coin B turbulent, switching fast to ${replacementB.symbol} +${replacementB.riseFromLowPct.toFixed(2)}% (5H)...`,
+                  liveLog: `Coin B turbulent (${activeB.symbol}), switching fast to ${replacementB.symbol} +${replacementB.riseFromLowPct.toFixed(2)}% (5H)`,
                   signalStrength: 'FORT',
                   exchangeCount,
                   sleepUntilMs: null,
@@ -9096,7 +9185,7 @@ export function createSalomaApiApp() {
                     pnlUsd,
                     pnlAr,
                     pnlPct,
-                    note: `Coin B turbulent -> Switch to ${replacementB.symbol} +2% (spread net +${netSpread}%)`,
+                    note: `Coin B turbulent -> Switch to ${replacementB.symbol} +2% 5H (spread net +${netSpread}%)`,
                     timestamp: nowMs
                   }
                 });
@@ -9111,7 +9200,8 @@ export function createSalomaApiApp() {
             enabled: true,
             action: 'EXIT_USDT',
             mood: 'WAIT',
-            statusLabel: 'Bad signal, exiting to USDT, searching next pair...',
+            statusLabel: 'Coin B turbulent, exiting to USDT, searching next pair...',
+            liveLog: 'Coin B turbulent, exiting to USDT, searching next pair...',
             signalStrength: 'FAIBLE',
             exchangeCount,
             sleepUntilMs: null,
@@ -9137,13 +9227,13 @@ export function createSalomaApiApp() {
               pnlUsd,
               pnlAr,
               pnlPct,
-              note: 'Bad signal -> Exit B to USDT & scan next A->B pair',
+              note: 'Coin B turbulent -> Exit to USDT & search next pair (3H/5H)',
               timestamp: nowMs
             }
           });
         }
 
-        // 1C. Coin B toujours stable et profitable -> Chase non-stop : boucle SPOT A -> B tant que spread net >= 0.5%
+        // 1C. PAS DE TURBULENCE -> RESTE DANS LA BOUCLE : Répète Buy A -> Spot B sans sortir vers USDT !
         const nextPair = (() => {
           for (const a of validAs) {
             for (const b of validBs) {
@@ -9157,19 +9247,26 @@ export function createSalomaApiApp() {
               }
             }
           }
+          // Même paire A -> B si toujours valide & stable (répétition non-stop)
+          const sameA = prevArbState.coinA ? evalMap.get(prevArbState.coinA.symbol) : null;
+          if (sameA && !sameA.isTurbulent && sameA.isValidA && evalB && !evalB.isTurbulent && evalB.isValidB && sameA.symbol !== evalB.symbol) {
+            const usesDirectPair = Boolean(
+              bybitSpotDirectCrossPairsCache?.map.has(`${sameA.symbol}/${evalB.symbol}`)
+            );
+            const netSpread = computeArbitrageNetSpreadPct(sameA, evalB, usesDirectPair);
+            if (netSpread >= minLoopContinueNetSpreadPct) {
+              return { coinA: sameA, coinB: evalB, netSpread, usesDirectPair };
+            }
+          }
           return null;
         })();
 
-        const shouldTakeProfitAndLoop =
-          (pnlPct >= 0.35 && Boolean(nextPair)) ||
-          (peakPnlPct >= 0.8 && pnlPct < peakPnlPct - 0.2);
-
-        if (shouldTakeProfitAndLoop && nextPair) {
+        // Enchaîner immédiatement la boucle suivante dès qu'un cycle stable A->B est prêt (pas de sortie vers USDT)
+        if (nextPair && nowMs - activeB.openedAt >= 1500) {
           const sellPrevB = await trySellSpotAll(activeB.symbol, activeB.qty);
           exchangeCount += 1;
           if (sellPrevB.ok) {
             await waitSpotSettle(90);
-            // Exécuter nouvelle boucle SPOT Market A (-3%) -> B (+2%) en <1s
             const buyA = await tryBuySpot1Usdt(nextPair.coinA);
             if (buyA.ok) {
               await waitSpotSettle(80);
@@ -9183,6 +9280,7 @@ export function createSalomaApiApp() {
               if (transAB.ok) {
                 const nextLoop = prevArbState.loopCount + 1;
                 exchangeCount += 1;
+                const loopMsg = `Loop #${nextLoop} A->B - Repeating, not exiting, market stable`;
                 return sendArbJson({
                   ok: true,
                   usdtBalance: bal.usdtBalance,
@@ -9190,8 +9288,8 @@ export function createSalomaApiApp() {
                   enabled: true,
                   action: 'LOOP_AB',
                   mood: 'EXCHANGE',
-                  statusLabel: `Trading FAST: Loop #${nextLoop} A->B - Chasing next exchange...`,
-                  liveLog: `Trading FAST: Loop #${nextLoop} (${nextPair.coinA.symbol} -> ${nextPair.coinB.symbol}) - Chasing next exchange...`,
+                  statusLabel: loopMsg,
+                  liveLog: `${loopMsg} (${nextPair.coinA.symbol} ${nextPair.coinA.dropFromHighPct.toFixed(2)}% 3H -> ${nextPair.coinB.symbol} +${nextPair.coinB.riseFromLowPct.toFixed(2)}% 5H)`,
                   signalStrength: 'FORT',
                   exchangeCount,
                   sleepUntilMs: null,
@@ -9236,98 +9334,77 @@ export function createSalomaApiApp() {
                     pnlUsd,
                     pnlAr,
                     pnlPct,
-                    note: `Trading FAST Loop #${nextLoop} (${nextPair.coinA.symbol} -3% -> ${transAB.usedDirectPair ? `Direct ${nextPair.coinA.symbol}/${nextPair.coinB.symbol}` : 'Spot USDT'} -> ${nextPair.coinB.symbol} +2%, net +${transAB.netSpread}%)`,
+                    note: `Loop #${nextLoop} A->B (${nextPair.coinA.symbol} 3H -> ${transAB.usedDirectPair ? `Direct ${nextPair.coinA.symbol}/${nextPair.coinB.symbol}` : 'Spot USDT'} -> ${nextPair.coinB.symbol} 5H, net +${transAB.netSpread}%)`,
                     timestamp: nowMs
                   }
                 });
               }
+
+              if (!transAB.soldA) {
+                return sendArbJson({
+                  ok: true,
+                  usdtBalance: bal.usdtBalance,
+                  capitalAr: bal.capitalAr,
+                  enabled: true,
+                  action: 'BUY_A',
+                  mood: 'BUY',
+                  statusLabel: `Loop #${Math.max(1, prevArbState.loopCount)} A->B - Repeating, not exiting, market stable`,
+                  liveLog: `Loop #${Math.max(1, prevArbState.loopCount)} (${nextPair.coinA.symbol} bought, swapping Spot to ${nextPair.coinB.symbol})`,
+                  signalStrength: 'FORT',
+                  exchangeCount,
+                  sleepUntilMs: null,
+                  arbitrageState: {
+                    phase: 'HOLDING_A',
+                    loopCount: prevArbState.loopCount,
+                    coinA: {
+                      symbol: nextPair.coinA.symbol,
+                      entryPrice: nextPair.coinA.livePrice,
+                      qty: qtyA,
+                      amountUsdt: tradeAmountUsdt,
+                      dropPct: nextPair.coinA.dropFromHighPct,
+                      spreadPct: nextPair.coinA.orderbook.spreadPct,
+                      turnover24h: nextPair.coinA.turnover24h,
+                      openedAt: nowMs
+                    },
+                    coinB: null,
+                    spreadNetPct: nextPair.netSpread,
+                    lastPairKey: `${nextPair.coinA.symbol}->${nextPair.coinB.symbol}`
+                  },
+                  focusedSymbol: nextPair.coinA.symbol,
+                  candles: nextPair.coinA.candles,
+                  bybitOrderId: buyA.orderId || null
+                });
+              }
             }
+
+            // A déjà revenu en USDT ou achat A non exécuté -> rester en SCANNING immédiat tout en gardant le loopCount
+            return sendArbJson({
+              ok: true,
+              usdtBalance: bal.usdtBalance,
+              capitalAr: bal.capitalAr,
+              enabled: true,
+              action: 'SCAN',
+              mood: 'WATCHING',
+              statusLabel: `Scanning ${market.pairs.length} pairs | A: -3% in 3H | B: +2% in 5H | Min 1$`,
+              signalStrength: 'MOYEN',
+              exchangeCount,
+              sleepUntilMs: null,
+              arbitrageState: {
+                phase: 'SCANNING',
+                loopCount: prevArbState.loopCount,
+                coinA: null,
+                coinB: null,
+                spreadNetPct: 0,
+                lastPairKey: null
+              },
+              focusedSymbol: activeB.symbol,
+              candles: evalB.candles
+            });
           }
-
-          const securedMsg = `Profit secured: +${Math.max(0, pnlUsd).toFixed(4)} USDT, searching next pair...`;
-          return sendArbJson({
-            ok: true,
-            usdtBalance: bal.usdtBalance,
-            capitalAr: bal.capitalAr,
-            enabled: true,
-            action: 'EXIT_USDT',
-            mood: 'WATCHING',
-            statusLabel: securedMsg,
-            liveLog: securedMsg,
-            signalStrength: 'MOYEN',
-            exchangeCount,
-            sleepUntilMs: null,
-            arbitrageState: {
-              phase: 'SCANNING',
-              loopCount: prevArbState.loopCount,
-              coinA: null,
-              coinB: null,
-              spreadNetPct: 0,
-              lastPairKey: null
-            },
-            focusedSymbol: activeB.symbol,
-            candles: evalB.candles,
-            tradeLog: {
-              id: `arb-realize-${nowMs}`,
-              actionType: 'SELL',
-              buyCoin: activeB.symbol,
-              exchangeCoin: 'USDT',
-              entryPrice: activeB.entryPrice,
-              exitPrice: curPrice,
-              amountUsdt: activeB.amountUsdt,
-              pnlUsd,
-              pnlAr,
-              pnlPct,
-              note: securedMsg,
-              timestamp: nowMs
-            }
-          });
         }
 
-        // Vérifier si spread < 0.5% après frais sans nouvelle paire rentable -> sécuriser profit en USDT et scanner
-        if (!nextPair && pnlPct >= 0.35) {
-          await trySellSpotAll(activeB.symbol, activeB.qty);
-          exchangeCount += 1;
-          const securedMsg = `Profit secured: +${Math.max(0, pnlUsd).toFixed(4)} USDT, searching next pair...`;
-          return sendArbJson({
-            ok: true,
-            usdtBalance: bal.usdtBalance,
-            capitalAr: bal.capitalAr,
-            enabled: true,
-            action: 'EXIT_USDT',
-            mood: 'WATCHING',
-            statusLabel: securedMsg,
-            liveLog: securedMsg,
-            signalStrength: 'MOYEN',
-            exchangeCount,
-            sleepUntilMs: null,
-            arbitrageState: {
-              phase: 'SCANNING',
-              loopCount: 0,
-              coinA: null,
-              coinB: null,
-              spreadNetPct: 0,
-              lastPairKey: null
-            },
-            focusedSymbol: activeB.symbol,
-            candles: evalB.candles,
-            tradeLog: {
-              id: `arb-tp-${nowMs}`,
-              actionType: 'SELL',
-              buyCoin: activeB.symbol,
-              exchangeCoin: 'USDT',
-              entryPrice: activeB.entryPrice,
-              exitPrice: curPrice,
-              amountUsdt: activeB.amountUsdt,
-              pnlUsd,
-              pnlAr,
-              pnlPct,
-              note: `Spread < 0.5% after Spot fees -> ${securedMsg}`,
-              timestamp: nowMs
-            }
-          });
-        }
-
+        // Marché stable -> Rester dans la boucle sans jamais sortir en USDT tant qu'il n'y a pas de turbulence
+        const holdLoopLabel = `Loop #${Math.max(1, prevArbState.loopCount)} A->B - Repeating, not exiting, market stable`;
         return sendArbJson({
           ok: true,
           usdtBalance: bal.usdtBalance,
@@ -9335,7 +9412,7 @@ export function createSalomaApiApp() {
           enabled: true,
           action: 'HOLD_B',
           mood: 'EXCHANGE',
-          statusLabel: `Trading FAST: Loop #${Math.max(1, prevArbState.loopCount)} A->B - Chasing next exchange...`,
+          statusLabel: holdLoopLabel,
           signalStrength: 'FORT',
           exchangeCount,
           sleepUntilMs: null,
@@ -9403,7 +9480,7 @@ export function createSalomaApiApp() {
           });
         }
 
-        // Si Coin A devient turbulente -> abandon immédiat et switch auto vers nouveau Coin A (-3%)
+        // Si Coin A devient turbulente -> abandon immédiat vers USDT puis recherche immédiate paire suivante 3H/5H
         if (!evalA || evalA.isTurbulent) {
           const sellA = await trySellSpotAll(activeA.symbol, activeA.qty);
           exchangeCount += 1;
@@ -9420,8 +9497,8 @@ export function createSalomaApiApp() {
                 enabled: true,
                 action: 'SWITCH_A',
                 mood: 'BUY',
-                statusLabel: `Coin A turbulent, switching to new Coin A: ${replacementPair.coinA.symbol} -3%...`,
-                liveLog: `Coin A turbulent, switching to new Coin A: ${replacementPair.coinA.symbol} -3%...`,
+                statusLabel: `Coin A turbulent, switching to ${replacementPair.coinA.symbol} ${replacementPair.coinA.dropFromHighPct.toFixed(2)}% (3H)...`,
+                liveLog: `Coin A turbulent, switching to ${replacementPair.coinA.symbol} ${replacementPair.coinA.dropFromHighPct.toFixed(2)}% (3H)`,
                 signalStrength: 'FORT',
                 exchangeCount,
                 sleepUntilMs: null,
@@ -9455,7 +9532,7 @@ export function createSalomaApiApp() {
                   pnlUsd,
                   pnlAr,
                   pnlPct,
-                  note: `Coin A turbulent -> Switch to new Coin A: ${replacementPair.coinA.symbol} -3%`,
+                  note: `Coin A turbulent -> Switch to ${replacementPair.coinA.symbol} (3H)`,
                   timestamp: nowMs
                 }
               });
@@ -9469,8 +9546,8 @@ export function createSalomaApiApp() {
             enabled: true,
             action: 'EXIT_USDT',
             mood: 'WATCHING',
-            statusLabel: 'Bad signal, exiting to USDT, searching next pair...',
-            liveLog: `Coin A turbulent (${activeA.symbol}), exiting fast to USDT, searching next pair...`,
+            statusLabel: 'Coin A turbulent, exiting to USDT, searching next pair...',
+            liveLog: 'Coin A turbulent, exiting to USDT, searching next pair...',
             signalStrength: 'FAIBLE',
             exchangeCount,
             sleepUntilMs: null,
@@ -9487,7 +9564,7 @@ export function createSalomaApiApp() {
           });
         }
 
-        // Coin A valide -> Ordre SPOT Market vers meilleur Coin B (+2% != A, direct A/B si liquide sinon A/USDT -> B/USDT)
+        // Coin A valide -> Ordre SPOT Market vers meilleur Coin B (+2% 5H != A, direct A/B si liquide sinon A/USDT -> B/USDT)
         const targetB =
           validBs.find(b => {
             if (b.symbol === activeA.symbol) return false;
@@ -9501,6 +9578,7 @@ export function createSalomaApiApp() {
           if (transAB.ok) {
             const nextLoop = prevArbState.loopCount + 1;
             exchangeCount += 1;
+            const swapMsg = `Loop #${nextLoop} A->B - Repeating, not exiting, market stable`;
             return sendArbJson({
               ok: true,
               usdtBalance: bal.usdtBalance,
@@ -9508,7 +9586,8 @@ export function createSalomaApiApp() {
               enabled: true,
               action: 'SWAP_AB',
               mood: 'EXCHANGE',
-              statusLabel: `Spot Loop #${nextLoop}: ${activeA.symbol} -> ${targetB.symbol} (${transAB.usedDirectPair ? 'Direct A/B 0.10%' : 'Spot USDT 0.10%×2'})`,
+              statusLabel: swapMsg,
+              liveLog: `Found: Buy ${activeA.symbol} ${evalA.dropFromHighPct.toFixed(2)}% (3H) -> Spot to ${targetB.symbol} +${targetB.riseFromLowPct.toFixed(2)}% (5H)`,
               signalStrength: 'FORT',
               exchangeCount,
               sleepUntilMs: null,
@@ -9544,14 +9623,13 @@ export function createSalomaApiApp() {
                 pnlUsd,
                 pnlAr,
                 pnlPct,
-                note: `Spot Market ${activeA.symbol} -> ${transAB.usedDirectPair ? `Direct ${activeA.symbol}/${targetB.symbol}` : 'Spot USDT'} -> ${targetB.symbol} +2% (Loop #${nextLoop}, net +${transAB.netSpread}%)`,
+                note: `Spot Market ${activeA.symbol} (3H) -> ${transAB.usedDirectPair ? `Direct ${activeA.symbol}/${targetB.symbol}` : 'Spot USDT'} -> ${targetB.symbol} (+${targetB.riseFromLowPct.toFixed(2)}% 5H) · Loop #${nextLoop}`,
                 timestamp: nowMs
               }
             });
           }
 
           if (transAB.soldA) {
-            // A vendu proprement en USDT mais B indisponible -> retour propre en USDT SCANNING
             return sendArbJson({
               ok: true,
               usdtBalance: bal.usdtBalance,
@@ -9559,7 +9637,7 @@ export function createSalomaApiApp() {
               enabled: true,
               action: 'EXIT_USDT',
               mood: 'WATCHING',
-              statusLabel: 'Scanning Spot arbitrage... Min 1$',
+              statusLabel: `Scanning ${market.pairs.length} pairs | A: -3% in 3H | B: +2% in 5H | Min 1$`,
               signalStrength: 'MOYEN',
               exchangeCount,
               sleepUntilMs: null,
@@ -9579,7 +9657,7 @@ export function createSalomaApiApp() {
       }
 
       // =====================================================
-      // CAS 3 : SCANNING EN USDT -> TROUVE A (-3%) & B (+2%) RÉELS ET EXÉCUTE SPOT A -> B
+      // CAS 3 : SCANNING EN USDT -> TROUVE A (-3% 3H) & B (+2% 5H) RÉELS ET EXÉCUTE SPOT A -> B
       // =====================================================
       for (const candidateA of validAs) {
         if (arbitrageExcludedHighMinCoins.has(candidateA.symbol)) continue;
@@ -9596,7 +9674,6 @@ export function createSalomaApiApp() {
 
         const buyA = await tryBuySpot1Usdt(candidateA);
         if (!buyA.ok) {
-          // Si minimum > 1$ ou échec sur cette paire, ignorer silencieusement et tester la paire suivante
           continue;
         }
 
@@ -9608,12 +9685,12 @@ export function createSalomaApiApp() {
           const transAB = await trySpotTransitionAToB(candidateA, qtyA, matchingB);
           if (transAB.soldA) soldACleanly = true;
           if (!transAB.ok) {
-            if (transAB.soldA) break; // A est déjà repassé en USDT
+            if (transAB.soldA) break;
             continue;
           }
           const nextLoop = prevArbState.loopCount + 1;
           exchangeCount += 1;
-          const foundMsg = `Scanning ${market.pairs.length} pairs... Found: A = ${candidateA.symbol} ${candidateA.dropFromHighPct.toFixed(1)}% / B = ${matchingB.symbol} +${matchingB.riseFromLowPct.toFixed(1)}% - Entering FAST`;
+          const foundMsg = `Found: Buy ${candidateA.symbol} ${candidateA.dropFromHighPct.toFixed(2)}% (3H) -> Spot to ${matchingB.symbol} +${matchingB.riseFromLowPct.toFixed(2)}% (5H)`;
           return sendArbJson({
             ok: true,
             usdtBalance: bal.usdtBalance,
@@ -9667,7 +9744,7 @@ export function createSalomaApiApp() {
               pnlUsd: 0,
               pnlAr: 0,
               pnlPct: transAB.netSpread,
-              note: `Spot Market: Buy ${candidateA.symbol} (${candidateA.dropFromHighPct}%) -> ${transAB.usedDirectPair ? `Direct ${candidateA.symbol}/${matchingB.symbol}` : 'Spot USDT'} -> ${matchingB.symbol} (+${matchingB.riseFromLowPct}%) · Loop #${nextLoop}`,
+              note: `${foundMsg} (${transAB.usedDirectPair ? `Direct ${candidateA.symbol}/${matchingB.symbol}` : 'Spot USDT'}) · Loop #${nextLoop}`,
               timestamp: nowMs
             }
           });
@@ -9676,7 +9753,7 @@ export function createSalomaApiApp() {
         if (!soldACleanly) {
           const primaryB = eligibleBsForA[0];
           const netSpread = computeArbitrageNetSpreadPct(candidateA, primaryB, false);
-          const foundMsg = `Scanning ${market.pairs.length} pairs... Found: A = ${candidateA.symbol} ${candidateA.dropFromHighPct.toFixed(1)}% / B = ${primaryB.symbol} +${primaryB.riseFromLowPct.toFixed(1)}% - Entering FAST`;
+          const foundMsg = `Found: Buy ${candidateA.symbol} ${candidateA.dropFromHighPct.toFixed(2)}% (3H) -> Spot to ${primaryB.symbol} +${primaryB.riseFromLowPct.toFixed(2)}% (5H)`;
           return sendArbJson({
             ok: true,
             usdtBalance: bal.usdtBalance,
@@ -9712,7 +9789,6 @@ export function createSalomaApiApp() {
           });
         }
 
-        // A vendu proprement en USDT mais tous les B candidats ont été ignorés -> reste proprement en USDT SCANNING
         break;
       }
 
@@ -9722,9 +9798,9 @@ export function createSalomaApiApp() {
       const scanFocus = bestCleanA || validBs[0] || evaluatedList[0];
 
       const scanStatusLabel =
-        turbulentCandidate && bestCleanA
-          ? `Coin A turbulent, switching to new Coin A: ${bestCleanA.symbol} -3%...`
-          : `Scanning ${market.pairs.length} pairs... Min 1$ | Stop Loss -2% ACTIVE`;
+        turbulentCandidate
+          ? 'Coin A turbulent, exiting to USDT, searching next pair...'
+          : `Scanning ${market.pairs.length} pairs | A: -3% in 3H | B: +2% in 5H | Min 1$`;
 
       return sendArbJson({
         ok: true,

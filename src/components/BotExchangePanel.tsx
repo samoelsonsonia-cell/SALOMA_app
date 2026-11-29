@@ -276,7 +276,7 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
         <div className="p-3 rounded-2xl bg-[#150D2E] border border-emerald-500/40 space-y-2">
           <div className="flex items-center justify-between gap-2">
             <span className="font-black text-[11px] text-emerald-300">
-              ARBITRAGE A (-3%) → B (+2%) · AUTO SCAN 100%
+              ARBITRAGE A (-3% · 3H) → B (+2% · 5H) · AUTO SCAN 100%
             </span>
             <span className="font-mono-num font-black text-[11px] px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/50 text-emerald-300">
               Loop #{arbitrageState.loopCount}
@@ -284,13 +284,13 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
           </div>
           <div className="grid grid-cols-3 gap-1.5 text-[10px]">
             <div className="p-2 rounded-xl bg-[#100926] border border-purple-500/30">
-              <span className="text-purple-300 block">Coin A (-3%)</span>
+              <span className="text-purple-300 block">Coin A (-3% · 3H)</span>
               <span className="font-mono-num font-black text-white text-xs">
                 {arbitrageState.coinA ? `${arbitrageState.coinA.symbol}` : 'Auto scan'}
               </span>
             </div>
             <div className="p-2 rounded-xl bg-[#100926] border border-purple-500/30">
-              <span className="text-purple-300 block">Coin B (+2%)</span>
+              <span className="text-purple-300 block">Coin B (+2% · 5H)</span>
               <span className="font-mono-num font-black text-emerald-300 text-xs">
                 {arbitrageState.coinB ? `${arbitrageState.coinB.symbol}` : 'Auto scan'}
               </span>
@@ -309,7 +309,7 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
             <span className="font-mono-num text-[9px] text-emerald-300 shrink-0">Max 0.30%</span>
           </div>
           <p className="text-[10px] text-purple-200/90">
-            Scan rapide 2-3s · Ordres SPOT Market &lt;1s · Rejette spread &gt; 0.30% · Boucle continue si profit net ≥ 0.50%.
+            Fenêtres 3H (A) / 5H (B) · Répète la boucle A→B sans sortir tant que marché stable · Sortie uniquement si turbulence ou SL -2%.
           </p>
 
           {/* LIVE ARBITRAGE LOGS */}
@@ -874,7 +874,7 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
                           />
                         </div>
                         <div className="flex items-center justify-between text-[9px] font-mono-num text-purple-300">
-                          <span>Cible {entryDropPct}%</span>
+                          <span>Cible {entryDropPct}% (3H)</span>
                           <span>${formatCoinPrice(opp.coinA.price)}</span>
                         </div>
                       </div>
@@ -917,7 +917,7 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
                           />
                         </div>
                         <div className="flex items-center justify-between text-[9px] font-mono-num text-purple-300">
-                          <span>Cible +{exitGainPct}%</span>
+                          <span>Cible +{exitGainPct}% (5H)</span>
                           <span>${formatCoinPrice(opp.coinB.price)}</span>
                         </div>
                       </div>
