@@ -65,7 +65,100 @@ export interface BotExchangeHistoryEntry {
   timestamp: number;
 }
 
+export interface BotExchangeArbitrageState {
+  phase: 'SCANNING' | 'HOLDING_A' | 'HOLDING_B' | 'SLEEP_30M';
+  loopCount: number;
+  coinA: {
+    symbol: string;
+    entryPrice: number;
+    qty: number;
+    amountUsdt: number;
+    dropPct: number;
+    spreadPct: number;
+    turnover24h: number;
+    openedAt: number;
+  } | null;
+  coinB: {
+    symbol: string;
+    entryPrice: number;
+    qty: number;
+    amountUsdt: number;
+    change24hPct: number;
+    spreadPct: number;
+    turnover24h: number;
+    openedAt: number;
+    peakPnlPct?: number;
+  } | null;
+  spreadNetPct: number;
+  lastPairKey: string | null;
+}
+
+export interface BotExchangeArbitrageOpportunity {
+  id: string;
+  coinA: {
+    symbol: string;
+    pair: string;
+    price: number;
+    dropPct: number;
+    volumeRatio: number;
+    spreadPct: number;
+    turnover24h: number;
+    isTurbulent: boolean;
+    isReady: boolean;
+  };
+  coinB: {
+    symbol: string;
+    pair: string;
+    price: number;
+    gainPct: number;
+    shortMomentumPct: number;
+    volumeRatio: number;
+    spreadPct: number;
+    turnover24h: number;
+    isTurbulent: boolean;
+    isReady: boolean;
+  };
+  netSpreadPct: number;
+  spotFeePct?: number;
+  totalSpreadPct?: number;
+  usesDirectPair?: boolean;
+  estimatedNetProfitUsd: number;
+  estimatedNetProfitAr: number;
+  quality: 'FORT' | 'MOYEN' | 'SURVEILLANCE';
+  isActivePair: boolean;
+  realConfirmed: boolean;
+  updatedAt: number;
+}
+
+export interface BotExchangeOpenPositionTelemetry {
+  symbol: string;
+  sideLabel: string;
+  entryPrice: number;
+  currentPrice: number;
+  stopLossPrice: number;
+  pnlPct: number;
+  distanceToSlPct: number;
+}
+
+export interface BotExchangeLiveLogItem {
+  id: string;
+  message: string;
+  level: 'info' | 'success' | 'warn' | 'sl';
+  timestamp: number;
+}
+
+const DEFAULT_ARBITRAGE_STATE: BotExchangeArbitrageState = {
+  phase: 'SCANNING',
+  loopCount: 0,
+  coinA: null,
+  coinB: null,
+  spreadNetPct: 0,
+  lastPairKey: null
+};
+
 interface PersistedBotExchangeData {
+  arbitrageMode: boolean;
+  arbitrageState: BotExchangeArbitrageState;
   watchedPairs: string[];
   amountArInput: string;
   entryDropPct: number;
@@ -86,8 +179,10 @@ const MIN_BYBIT_USDT = 1;
 
 function loadPersistedState(storageKey: string): PersistedBotExchangeData {
   const fallback: PersistedBotExchangeData = {
+    arbitrageMode: true,
+    arbitrageState: DEFAULT_ARBITRAGE_STATE,
     watchedPairs: DEFAULT_WATCHED,
-    amountArInput: '0',
+    amountArInput: '4750',
     entryDropPct: -3,
     exitGainPct: 2,
     exchangeCount: 0,
@@ -105,11 +200,23 @@ function loadPersistedState(storageKey: string): PersistedBotExchangeData {
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<PersistedBotExchangeData>;
     return {
+      arbitrageMode: typeof parsed.arbitrageMode === 'boolean' ? parsed.arbitrageMode : true,
+      arbitrageState:
+        parsed.arbitrageState && typeof parsed.arbitrageState === 'object'
+          ? {
+              phase: parsed.arbitrageState.phase || 'SCANNING',
+              loopCount: Math.max(0, Number(parsed.arbitrageState.loopCount) || 0),
+              coinA: parsed.arbitrageState.coinA || null,
+              coinB: parsed.arbitrageState.coinB || null,
+              spreadNetPct: Number(parsed.arbitrageState.spreadNetPct) || 0,
+              lastPairKey: parsed.arbitrageState.lastPairKey || null
+            }
+          : DEFAULT_ARBITRAGE_STATE,
       watchedPairs:
         Array.isArray(parsed.watchedPairs) && parsed.watchedPairs.length > 0
           ? parsed.watchedPairs.map(s => String(s).toUpperCase().trim()).filter(Boolean)
           : DEFAULT_WATCHED,
-      amountArInput: typeof parsed.amountArInput === 'string' ? parsed.amountArInput : '0',
+      amountArInput: typeof parsed.amountArInput === 'string' ? parsed.amountArInput : '4750',
       entryDropPct: Number.isFinite(Number(parsed.entryDropPct)) ? Number(parsed.entryDropPct) : -3,
       exitGainPct: Number.isFinite(Number(parsed.exitGainPct)) ? Number(parsed.exitGainPct) : 2,
       exchangeCount: Math.max(0, Number(parsed.exchangeCount) || 0),
@@ -148,6 +255,13 @@ export function useBotExchangeEngine(params: {
   const [bybitCapitalAr, setBybitCapitalAr] = useState<number>(0);
   const [bybitError, setBybitError] = useState<string | null>(null);
 
+  const [arbitrageMode, setArbitrageMode] = useState<boolean>(initial.arbitrageMode);
+  const [arbitrageState, setArbitrageState] = useState<BotExchangeArbitrageState>(initial.arbitrageState);
+  const [arbitrageOpportunities, setArbitrageOpportunities] = useState<BotExchangeArbitrageOpportunity[]>([]);
+  const [opportunitiesLoading, setOpportunitiesLoading] = useState<boolean>(false);
+  const [opportunitiesUpdatedAt, setOpportunitiesUpdatedAt] = useState<number | null>(null);
+  const [scannedPairsCount, setScannedPairsCount] = useState<number>(0);
+  const [eligibleMin1Count, setEligibleMin1Count] = useState<number>(0);
   const [watchedPairs, setWatchedPairs] = useState<string[]>(initial.watchedPairs);
   const [amountArInput, setAmountArInput] = useState<string>(initial.amountArInput);
   const [entryDropPct, setEntryDropPct] = useState<number>(initial.entryDropPct);
@@ -164,7 +278,11 @@ export function useBotExchangeEngine(params: {
   const [history, setHistory] = useState<BotExchangeHistoryEntry[]>(initial.history);
 
   const [focusedSymbol, setFocusedSymbol] = useState<string>(
-    initial.position?.symbol || initial.watchedPairs[0] || 'PEPE'
+    initial.arbitrageState?.coinB?.symbol ||
+      initial.arbitrageState?.coinA?.symbol ||
+      initial.position?.symbol ||
+      initial.watchedPairs[0] ||
+      'PEPE'
   );
   const [candles, setCandles] = useState<BotExchangeCandleItem[]>([]);
   const [mood, setMood] = useState<BotExchangeAvatarMood>('OFF');
@@ -172,17 +290,43 @@ export function useBotExchangeEngine(params: {
   const [preparedCoin, setPreparedCoin] = useState<BotExchangePreparedCoin | null>(null);
   const [watchedSignals, setWatchedSignals] = useState<BotExchangeWatchedSignal[]>([]);
   const [statusLabel, setStatusLabel] = useState<string>(
-    'Robot Échange prêt (Spot Bybit uniquement · Signal FORT requis)'
+    initial.arbitrageMode
+      ? 'Arbitrage A→B prêt · 100% Automatique · Min 1$'
+      : 'Robot Échange prêt (Spot Bybit uniquement · Signal FORT requis)'
   );
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [startError, setStartError] = useState<string | null>(null);
+  const [openPositionTelemetry, setOpenPositionTelemetry] =
+    useState<BotExchangeOpenPositionTelemetry | null>(null);
+  const [liveLogs, setLiveLogs] = useState<BotExchangeLiveLogItem[]>([]);
 
   const tickIndexRef = useRef<number>(0);
   const tickBusyRef = useRef<boolean>(false);
+  const oppsBusyRef = useRef<boolean>(false);
+
+  const appendLiveLog = useCallback(
+    (message: string, level: BotExchangeLiveLogItem['level'] = 'info') => {
+      const clean = String(message || '').trim();
+      if (!clean) return;
+      setLiveLogs(prev => {
+        if (prev[0]?.message === clean) return prev;
+        const entry: BotExchangeLiveLogItem = {
+          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          message: clean,
+          level,
+          timestamp: Date.now()
+        };
+        return [entry, ...prev].slice(0, 25);
+      });
+    },
+    []
+  );
 
   // Sync from storage if user changes
   useEffect(() => {
     const loaded = loadPersistedState(storageKey);
+    setArbitrageMode(loaded.arbitrageMode);
+    setArbitrageState(loaded.arbitrageState);
     setWatchedPairs(loaded.watchedPairs);
     setAmountArInput(loaded.amountArInput);
     setEntryDropPct(loaded.entryDropPct);
@@ -202,6 +346,8 @@ export function useBotExchangeEngine(params: {
     if (typeof window === 'undefined') return;
     try {
       const payload: PersistedBotExchangeData = {
+        arbitrageMode,
+        arbitrageState,
         watchedPairs,
         amountArInput,
         entryDropPct,
@@ -221,6 +367,8 @@ export function useBotExchangeEngine(params: {
     }
   }, [
     storageKey,
+    arbitrageMode,
+    arbitrageState,
     watchedPairs,
     amountArInput,
     entryDropPct,
@@ -348,6 +496,60 @@ export function useBotExchangeEngine(params: {
     [numericAmountAr]
   );
 
+  const fetchArbitrageOpportunities = useCallback(async () => {
+    if (!sessionToken || !arbitrageMode || oppsBusyRef.current) return;
+    oppsBusyRef.current = true;
+    setOpportunitiesLoading(prev => (arbitrageOpportunities.length === 0 ? true : prev));
+    try {
+      const stake = Math.max(1, numericAmountUsdt >= 1 ? numericAmountUsdt : 1);
+      const res = await apiRequest<{
+        ok: boolean;
+        scannedCount?: number;
+        eligibleMin1Count?: number;
+        opportunities?: BotExchangeArbitrageOpportunity[];
+      }>(
+        `/api/bot-exchange/arbitrage-opportunities?entryDropPct=${encodeURIComponent(
+          String(entryDropPct)
+        )}&exitGainPct=${encodeURIComponent(String(exitGainPct))}&amountUsdt=${encodeURIComponent(
+          String(stake)
+        )}${
+          arbitrageState.lastPairKey
+            ? `&activePairKey=${encodeURIComponent(arbitrageState.lastPairKey)}`
+            : ''
+        }`,
+        { token: sessionToken, timeoutMs: 12000 }
+      );
+      if (Array.isArray(res?.opportunities)) {
+        setArbitrageOpportunities(res.opportunities);
+        setOpportunitiesUpdatedAt(Date.now());
+      }
+      if (typeof res?.scannedCount === 'number') setScannedPairsCount(res.scannedCount);
+      if (typeof res?.eligibleMin1Count === 'number') setEligibleMin1Count(res.eligibleMin1Count);
+    } catch {
+      // ignore transient opportunities poll errors
+    } finally {
+      oppsBusyRef.current = false;
+      setOpportunitiesLoading(false);
+    }
+  }, [
+    sessionToken,
+    arbitrageMode,
+    arbitrageOpportunities.length,
+    numericAmountUsdt,
+    entryDropPct,
+    exitGainPct,
+    arbitrageState.lastPairKey
+  ]);
+
+  useEffect(() => {
+    if (!sessionToken || !arbitrageMode || enabled) return;
+    void fetchArbitrageOpportunities();
+    const timer = setInterval(() => {
+      void fetchArbitrageOpportunities();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [sessionToken, arbitrageMode, enabled, fetchArbitrageOpportunities]);
+
   const syncedPercent = useMemo(() => {
     if (bybitCapitalAr <= 0 || numericAmountAr <= 0) return 0;
     return Number(Math.min(100, (numericAmountAr / bybitCapitalAr) * 100).toFixed(1));
@@ -408,6 +610,129 @@ export function useBotExchangeEngine(params: {
       const executionMode = 'SPOT_ONLY';
       const category = 'spot';
       const forbidConversion = true;
+
+      if (arbitrageMode) {
+        const arbAmountUsdt = Math.max(
+          MIN_BYBIT_USDT,
+          Math.min(
+            bybitUsdtBalance >= MIN_BYBIT_USDT ? bybitUsdtBalance : MIN_BYBIT_USDT,
+            numericAmountUsdt >= MIN_BYBIT_USDT ? numericAmountUsdt : MIN_BYBIT_USDT
+          )
+        );
+        const res = await apiRequest<{
+          ok: boolean;
+          blockedConversion?: boolean;
+          error?: string;
+          usdtBalance: number;
+          capitalAr: number;
+          enabled: boolean;
+          action: string;
+          mood: BotExchangeAvatarMood;
+          signalStrength?: BotExchangeSignalStrength;
+          statusLabel: string;
+          arbitrageState: BotExchangeArbitrageState;
+          sleepUntilMs: number | null;
+          exchangeCount: number;
+          focusedSymbol: string;
+          candles: BotExchangeCandleItem[];
+          scannedCount?: number;
+          eligibleMin1Count?: number;
+          opportunities?: BotExchangeArbitrageOpportunity[];
+          openPositionTelemetry?: BotExchangeOpenPositionTelemetry | null;
+          liveLog?: string;
+          tradeLog?: BotExchangeHistoryEntry;
+        }>('/api/bot-exchange/arbitrage-tick', {
+          method: 'POST',
+          token: sessionToken,
+          timeoutMs: 12000,
+          body: {
+            executionMode,
+            category,
+            forbidConversion,
+            orderTypeTag: 'bybit_spot',
+            amountUsdt: arbAmountUsdt,
+            entryDropPct,
+            exitGainPct,
+            exchangeCount,
+            sleepUntilMs: null,
+            arbitrageState
+          }
+        });
+
+        if (res.blockedConversion || res.action === 'BLOCKED_CONVERSION') {
+          setEnabled(false);
+          setMood('OFF');
+          const msg = res.error || 'Conversion interdite - Spot uniquement';
+          setStatusLabel(msg);
+          setStartError(msg);
+          appendLiveLog(msg, 'warn');
+          return;
+        }
+
+        if (typeof res.usdtBalance === 'number') setBybitUsdtBalance(res.usdtBalance);
+        if (typeof res.capitalAr === 'number') setBybitCapitalAr(res.capitalAr);
+        if (!res.enabled) setEnabled(false);
+        setMood(res.mood || 'WATCHING');
+        if (res.signalStrength) setSignalStrength(res.signalStrength);
+        if (Array.isArray(res.opportunities)) {
+          setArbitrageOpportunities(res.opportunities);
+          setOpportunitiesUpdatedAt(Date.now());
+        }
+        if (typeof res.scannedCount === 'number') setScannedPairsCount(res.scannedCount);
+        if (typeof res.eligibleMin1Count === 'number') setEligibleMin1Count(res.eligibleMin1Count);
+        if ('openPositionTelemetry' in res) {
+          setOpenPositionTelemetry(res.openPositionTelemetry ?? null);
+        }
+        if (res.arbitrageState) {
+          setArbitrageState(res.arbitrageState);
+          const activeCoin = res.arbitrageState.coinB || res.arbitrageState.coinA;
+          setPosition(
+            activeCoin
+              ? {
+                  symbol: activeCoin.symbol,
+                  entryPrice: activeCoin.entryPrice,
+                  qty: activeCoin.qty,
+                  amountUsdt: activeCoin.amountUsdt,
+                  openedAt: activeCoin.openedAt
+                }
+              : null
+          );
+        }
+        const nextStatus =
+          res.statusLabel || 'Scanning arbitrage FAST... Min 1$ | Stop Loss -2% ACTIVE';
+        setStatusLabel(nextStatus);
+        const logText = res.liveLog || nextStatus;
+        const logLevel: BotExchangeLiveLogItem['level'] =
+          /stop loss/i.test(logText)
+            ? 'sl'
+            : /turbulent|bad signal|exit/i.test(logText)
+            ? 'warn'
+            : /found|loop|profit secured/i.test(logText)
+            ? 'success'
+            : 'info';
+        appendLiveLog(logText, logLevel);
+
+        setSleepUntilMs(null);
+        if (typeof res.exchangeCount === 'number') setExchangeCount(res.exchangeCount);
+        if (res.focusedSymbol) setFocusedSymbol(res.focusedSymbol);
+        if (Array.isArray(res.candles) && res.candles.length > 0) {
+          setCandles(res.candles);
+        }
+
+        if (res.tradeLog) {
+          const log = res.tradeLog;
+          setHistory(prev => [log, ...prev]);
+          if (log.pnlUsd > 0) {
+            setTotalProfitUsd(p => Number((p + log.pnlUsd).toFixed(4)));
+            setTotalProfitAr(p => Math.round(p + log.pnlAr));
+          } else if (log.pnlUsd < 0) {
+            setTotalLossUsd(l => Number((l + Math.abs(log.pnlUsd)).toFixed(4)));
+            setTotalLossAr(l => Math.round(l + Math.abs(log.pnlAr)));
+          }
+        }
+        return;
+      }
+
       const res = await apiRequest<{
         ok: boolean;
         blockedConversion?: boolean;
@@ -485,7 +810,11 @@ export function useBotExchangeEngine(params: {
         }
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Erreur Robot Échange';
+      const rawMsg = err instanceof Error ? err.message : 'Erreur Robot Échange';
+      // Ne jamais afficher "Order value exceeded lower limit" dans l'UI
+      const msg = /lower limit|order value exceeded/i.test(rawMsg)
+        ? 'Scanning arbitrage... Min 1$'
+        : rawMsg;
       setStatusLabel(msg);
       if (
         msg.includes('Minimum Bybit') ||
@@ -502,6 +831,9 @@ export function useBotExchangeEngine(params: {
   }, [
     sessionToken,
     enabled,
+    arbitrageMode,
+    arbitrageState,
+    bybitUsdtBalance,
     watchedPairs,
     numericAmountUsdt,
     entryDropPct,
@@ -509,7 +841,8 @@ export function useBotExchangeEngine(params: {
     exchangeCount,
     position,
     sleepUntilMs,
-    focusedSymbol
+    focusedSymbol,
+    appendLiveLog
   ]);
 
   useEffect(() => {
@@ -517,9 +850,34 @@ export function useBotExchangeEngine(params: {
     void runTick();
     const interval = setInterval(() => {
       void runTick();
-    }, 4500);
+    }, arbitrageMode ? 2500 : 4500);
     return () => clearInterval(interval);
-  }, [enabled, runTick]);
+  }, [enabled, arbitrageMode, runTick]);
+
+  // Live fallback Stop Loss -2% telemetry computed continuously from live ticker prices
+  const computedOpenPositionTelemetry = useMemo<BotExchangeOpenPositionTelemetry | null>(() => {
+    if (openPositionTelemetry) return openPositionTelemetry;
+    const activeCoin = arbitrageMode
+      ? arbitrageState.coinB || arbitrageState.coinA
+      : position;
+    if (!activeCoin || activeCoin.entryPrice <= 0) return null;
+    const liveTicker = pairs.find(p => p.symbol === activeCoin.symbol);
+    const curPrice = liveTicker?.price || activeCoin.entryPrice;
+    const pnlPct = Number((((curPrice - activeCoin.entryPrice) / activeCoin.entryPrice) * 100).toFixed(2));
+    return {
+      symbol: activeCoin.symbol,
+      sideLabel: arbitrageMode
+        ? arbitrageState.coinB?.symbol === activeCoin.symbol
+          ? 'B (+2%)'
+          : 'A (-3%)'
+        : 'SPOT',
+      entryPrice: activeCoin.entryPrice,
+      currentPrice: curPrice,
+      stopLossPrice: Number((activeCoin.entryPrice * 0.98).toPrecision(8)),
+      pnlPct,
+      distanceToSlPct: Number(Math.max(0, pnlPct - -2).toFixed(2))
+    };
+  }, [openPositionTelemetry, arbitrageMode, arbitrageState, position, pairs]);
 
   const startRobot = useCallback(() => {
     setStartError(null);
@@ -529,6 +887,28 @@ export function useBotExchangeEngine(params: {
       onNotify?.(msg);
       return;
     }
+    if (exchangeCount >= MAX_EXCHANGES) {
+      const msg = 'Limite 300/300 échanges atteinte.';
+      setStartError(msg);
+      onNotify?.(msg);
+      return;
+    }
+
+    if (arbitrageMode) {
+      // Zéro action humaine : force automatiquement minimum 1$ si le champ était inférieur à 1 USDT
+      if (numericAmountUsdt < MIN_BYBIT_USDT) {
+        setAmountArInput(String(Math.round(MIN_BYBIT_USDT * USD_TO_MGA)));
+      }
+      setSleepUntilMs(null);
+      setEnabled(true);
+      setMood('WATCHING');
+      const startMsg = 'Scanning arbitrage FAST... Min 1$ | Stop Loss -2% ACTIVE';
+      setStatusLabel(startMsg);
+      appendLiveLog(startMsg, 'info');
+      onNotify?.('Arbitrage FAST A→B démarré (Min 1$ · Stop Loss -2%)');
+      return;
+    }
+
     if (numericAmountUsdt < MIN_BYBIT_USDT) {
       const msg = `Montant trop faible (${numericAmountUsdt.toFixed(2)} USDT). Minimum Bybit : 1 USDT.`;
       setStartError(msg);
@@ -547,17 +927,12 @@ export function useBotExchangeEngine(params: {
       onNotify?.(msg);
       return;
     }
-    if (exchangeCount >= MAX_EXCHANGES) {
-      const msg = 'Limite 300/300 échanges atteinte.';
-      setStartError(msg);
-      onNotify?.(msg);
-      return;
-    }
     setEnabled(true);
     setMood('WATCHING');
     setStatusLabel(`Regarde ${watchedPairs[0]}...`);
     onNotify?.('Robot Échange démarré (Spot uniquement)');
   }, [
+    arbitrageMode,
     bybitConnected,
     bybitUsdtBalance,
     numericAmountUsdt,
@@ -569,9 +944,9 @@ export function useBotExchangeEngine(params: {
   const stopRobot = useCallback(() => {
     setEnabled(false);
     setMood('OFF');
-    setStatusLabel('Robot Échange arrêté');
-    onNotify?.('Robot Échange arrêté');
-  }, [onNotify]);
+    setStatusLabel(arbitrageMode ? 'Arbitrage A→B arrêté' : 'Robot Échange arrêté');
+    onNotify?.(arbitrageMode ? 'Arbitrage A→B arrêté' : 'Robot Échange arrêté');
+  }, [arbitrageMode, onNotify]);
 
   const clearHistory = useCallback(() => {
     setHistory([]);
@@ -580,6 +955,7 @@ export function useBotExchangeEngine(params: {
     setTotalProfitAr(0);
     setTotalLossUsd(0);
     setTotalLossAr(0);
+    setArbitrageState(DEFAULT_ARBITRAGE_STATE);
     onNotify?.('Historique Robot Échange effacé');
   }, [onNotify]);
 
@@ -591,6 +967,14 @@ export function useBotExchangeEngine(params: {
     bybitUsdtBalance,
     bybitCapitalAr,
     bybitError,
+    arbitrageMode,
+    setArbitrageMode,
+    arbitrageState,
+    arbitrageOpportunities,
+    opportunitiesLoading,
+    opportunitiesUpdatedAt,
+    scannedPairsCount,
+    eligibleMin1Count,
     watchedPairs,
     toggleWatchedPair,
     amountArInput,
@@ -627,6 +1011,11 @@ export function useBotExchangeEngine(params: {
     statusLabel,
     history,
     clearHistory,
-    refreshMarket: fetchBalanceAndPairs
+    openPositionTelemetry: computedOpenPositionTelemetry,
+    liveLogs,
+    refreshMarket: () => {
+      void fetchBalanceAndPairs();
+      void fetchArbitrageOpportunities();
+    }
   };
 }

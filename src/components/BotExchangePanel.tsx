@@ -1,13 +1,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  ArrowRight,
   Check,
   History,
   Play,
   RefreshCw,
   Search,
   Square,
-  Trash2
+  Trash2,
+  TrendingDown,
+  TrendingUp
 } from 'lucide-react';
 import type { useBotExchangeEngine } from '../hooks/useBotExchangeEngine.ts';
 import { BotExchangeAvatarScene } from './BotExchangeAvatarScene.tsx';
@@ -32,6 +35,14 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
     bybitUsdtBalance,
     bybitCapitalAr,
     bybitError,
+    arbitrageMode,
+    setArbitrageMode,
+    arbitrageState,
+    arbitrageOpportunities,
+    opportunitiesLoading,
+    opportunitiesUpdatedAt,
+    scannedPairsCount,
+    eligibleMin1Count,
     watchedPairs,
     toggleWatchedPair,
     amountArInput,
@@ -67,6 +78,8 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
     statusLabel,
     history,
     clearHistory,
+    openPositionTelemetry,
+    liveLogs,
     refreshMarket
   } = engine;
 
@@ -110,13 +123,14 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
     Math.max(1e-12, liveFocusedPrice * 0.002)
   );
 
-  const canStart =
-    bybitConnected &&
-    bybitUsdtBalance >= 1 &&
-    numericAmountUsdt >= 1 &&
-    numericAmountUsdt <= bybitUsdtBalance + 1e-6 &&
-    watchedPairs.length > 0 &&
-    exchangeCount < maxExchanges;
+  const canStart = arbitrageMode
+    ? bybitConnected && bybitUsdtBalance >= 1 && exchangeCount < maxExchanges
+    : bybitConnected &&
+      bybitUsdtBalance >= 1 &&
+      numericAmountUsdt >= 1 &&
+      numericAmountUsdt <= bybitUsdtBalance + 1e-6 &&
+      watchedPairs.length > 0 &&
+      exchangeCount < maxExchanges;
 
   if (viewMode === 'history') {
     return (
@@ -179,19 +193,31 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
           <div className="space-y-2 max-h-[420px] overflow-y-auto pr-0.5">
             {history.map(item => {
               const isGain = item.pnlUsd >= 0;
+              const isStopLoss = item.actionType === 'STOP_LOSS';
               const dt = new Date(item.timestamp);
               return (
                 <div
                   key={item.id}
-                  className="p-3 rounded-xl bg-[#150D2E] border border-[#8B5CF6]/35 space-y-1.5"
+                  className={`p-3 rounded-xl space-y-1.5 border ${
+                    isStopLoss
+                      ? 'bg-rose-950/40 border-rose-500/70'
+                      : 'bg-[#150D2E] border-[#8B5CF6]/35'
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-black text-white text-xs">
-                      {item.actionType === 'BUY'
-                        ? `BUY ${item.buyCoin}`
-                        : `${item.buyCoin} → ${item.exchangeCoin}`}
-                    </span>
-                    <span className="text-[10px] font-mono-num text-purple-300">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {isStopLoss && (
+                        <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white font-black text-[9px] shrink-0">
+                          STOP LOSS -2%
+                        </span>
+                      )}
+                      <span className="font-black text-white text-xs truncate">
+                        {item.actionType === 'BUY'
+                          ? `BUY ${item.buyCoin}`
+                          : `${item.buyCoin} → ${item.exchangeCoin}`}
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-mono-num text-purple-300 shrink-0">
                       {dt.toLocaleDateString('fr-FR')} ·{' '}
                       {dt.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
                     </span>
@@ -204,10 +230,12 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
                     <span className={`font-black ${isGain ? 'text-emerald-400' : 'text-rose-400'}`}>
                       {item.actionType === 'BUY'
                         ? `${item.amountUsdt.toFixed(2)} USDT`
-                        : `${isGain ? '+' : ''}$${item.pnlUsd.toFixed(2)} (${isGain ? '+' : ''}${item.pnlAr.toLocaleString('fr-FR')} Ar)`}
+                        : `${isGain ? '+' : ''}$${item.pnlUsd.toFixed(4)} (${isGain ? '+' : ''}${item.pnlAr.toLocaleString('fr-FR')} Ar)`}
                     </span>
                   </div>
-                  <div className="text-[10px] text-purple-300/85">{item.note}</div>
+                  <div className={`text-[10px] ${isStopLoss ? 'text-rose-200 font-bold' : 'text-purple-300/85'}`}>
+                    {item.note}
+                  </div>
                 </div>
               );
             })}
@@ -226,7 +254,9 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
             2. ROBOT ÉCHANGE (Spot Bybit)
           </span>
           <span className="text-[10px] text-purple-300 block truncate">
-            Spot uniquement (Conversion interdite) · Signal FORT requis · Stop Loss -2%
+            {arbitrageMode
+              ? 'Arbitrage A→B 100% Auto · Min 1$ · Prix & Carnet Bybit réels'
+              : 'Spot uniquement (Conversion interdite) · Signal FORT requis · Stop Loss -2%'}
           </span>
         </div>
         <button
@@ -238,6 +268,122 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
           <span>Historique ({history.length})</span>
         </button>
       </div>
+
+      {/* ALWAYS VISIBLE STOP LOSS -2% BADGE */}
+      <div className="px-3 py-2 rounded-xl bg-rose-600/20 border-2 border-rose-500 flex items-center justify-between gap-2 shadow-[0_0_12px_rgba(244,63,94,0.22)]">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="w-2.5 h-2.5 rounded-sm bg-rose-500 animate-pulse shrink-0" />
+          <span className="font-mono-num font-black text-xs text-rose-100 tracking-wide truncate">
+            STOP LOSS: -2% | ACTIVE
+          </span>
+        </div>
+        <span className="font-mono-num text-[10px] font-bold text-rose-200 shrink-0">
+          SORTIE USDT IMMÉDIATE
+        </span>
+      </div>
+
+      {/* MODE SELECTOR : ARBITRAGE AUTO A->B vs SPOT ÉCHANGE PAIRES */}
+      <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#100926] border border-[#8B5CF6]/40">
+        <button
+          type="button"
+          disabled={enabled}
+          onClick={() => setArbitrageMode(true)}
+          className={`min-h-[38px] px-2.5 py-1.5 rounded-lg font-black text-[11px] transition disabled:opacity-70 ${
+            arbitrageMode
+              ? 'bg-gradient-to-r from-emerald-600 to-[#7C3AED] text-white shadow'
+              : 'text-purple-300 hover:text-white'
+          }`}
+        >
+          Arbitrage Auto A→B (Min 1$)
+        </button>
+        <button
+          type="button"
+          disabled={enabled}
+          onClick={() => setArbitrageMode(false)}
+          className={`min-h-[38px] px-2.5 py-1.5 rounded-lg font-black text-[11px] transition disabled:opacity-70 ${
+            !arbitrageMode
+              ? 'bg-[#7C3AED] text-white shadow'
+              : 'text-purple-300 hover:text-white'
+          }`}
+        >
+          Spot Échange (Paires)
+        </button>
+      </div>
+
+      {/* ARBITRAGE A -> B LIVE SUMMARY CARD */}
+      {arbitrageMode && (
+        <div className="p-3 rounded-2xl bg-[#150D2E] border border-emerald-500/40 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-black text-[11px] text-emerald-300">
+              ARBITRAGE A (-3%) → B (+2%) · AUTO SCAN 100%
+            </span>
+            <span className="font-mono-num font-black text-[11px] px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/50 text-emerald-300">
+              Loop #{arbitrageState.loopCount}
+            </span>
+          </div>
+          <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+            <div className="p-2 rounded-xl bg-[#100926] border border-purple-500/30">
+              <span className="text-purple-300 block">Coin A (-3%)</span>
+              <span className="font-mono-num font-black text-white text-xs">
+                {arbitrageState.coinA ? `${arbitrageState.coinA.symbol}` : 'Auto scan'}
+              </span>
+            </div>
+            <div className="p-2 rounded-xl bg-[#100926] border border-purple-500/30">
+              <span className="text-purple-300 block">Coin B (+2%)</span>
+              <span className="font-mono-num font-black text-emerald-300 text-xs">
+                {arbitrageState.coinB ? `${arbitrageState.coinB.symbol}` : 'Auto scan'}
+              </span>
+            </div>
+            <div className="p-2 rounded-xl bg-[#100926] border border-purple-500/30">
+              <span className="text-purple-300 block">Profit net Spot</span>
+              <span className="font-mono-num font-black text-amber-300 text-xs">
+                {arbitrageState.spreadNetPct > 0
+                  ? `+${arbitrageState.spreadNetPct.toFixed(2)}%`
+                  : '> 1.00%'}
+              </span>
+            </div>
+          </div>
+          <div className="px-2.5 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-400/50 text-[10px] font-black text-emerald-200 flex items-center justify-between gap-2">
+            <span>Using SPOT, not Convert - Fee 0.10%, Spread 0.05%</span>
+            <span className="font-mono-num text-[9px] text-emerald-300 shrink-0">Max 0.30%</span>
+          </div>
+          <p className="text-[10px] text-purple-200/90">
+            Scan rapide 2-3s · Ordres SPOT Market &lt;1s · Rejette spread &gt; 0.30% · Boucle continue si profit net ≥ 0.50%.
+          </p>
+
+          {/* LIVE ARBITRAGE LOGS */}
+          {liveLogs.length > 0 && (
+            <div className="p-2 rounded-xl bg-[#0B061B] border border-purple-500/30 space-y-1 max-h-28 overflow-y-auto">
+              <div className="text-[9px] font-black uppercase tracking-wider text-purple-300">
+                Journal en direct
+              </div>
+              {liveLogs.slice(0, 8).map(log => (
+                <div
+                  key={log.id}
+                  className={`text-[10px] font-mono-num leading-snug flex items-start justify-between gap-2 ${
+                    log.level === 'sl'
+                      ? 'text-rose-300 font-black'
+                      : log.level === 'warn'
+                      ? 'text-amber-300'
+                      : log.level === 'success'
+                      ? 'text-emerald-300 font-bold'
+                      : 'text-purple-200'
+                  }`}
+                >
+                  <span className="truncate">{log.message}</span>
+                  <span className="text-[9px] text-purple-400 shrink-0">
+                    {new Date(log.timestamp).toLocaleTimeString('fr-FR', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit'
+                    })}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 1. SOLDE BYBIT RÉEL + INVESTISSEMENT SYNCHRONISÉ */}
       <div className="p-3.5 rounded-2xl bg-[#150D2E] border-2 border-[#8B5CF6]/55 space-y-3">
@@ -317,9 +463,14 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
             placeholder="Ex: 4000"
             className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#100926] border-2 border-[#8B5CF6]/45 text-white font-mono-num font-black text-sm focus:outline-none focus:border-emerald-400"
           />
-          {numericAmountUsdt < 1 && (
+          {!arbitrageMode && numericAmountUsdt < 1 && (
             <p className="text-[11px] font-bold text-amber-300 pt-0.5">
               Minimum Bybit : 1 USDT requis pour démarrer ({Math.ceil(4750).toLocaleString('fr-FR')} Ar).
+            </p>
+          )}
+          {arbitrageMode && (
+            <p className="text-[11px] font-bold text-emerald-300 pt-0.5">
+              Minimum 1$ automatique : fonctionne dès 1.00 USDT (ex: 1.04 USDT → trade 1.00 USDT).
             </p>
           )}
         </div>
@@ -435,12 +586,20 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center justify-between text-[10px] text-purple-300 px-0.5">
-            <span>
-              Mode : <strong className="text-emerald-300">SPOT BYBIT</strong> ·{' '}
-              <span className="text-rose-300">Conversion interdite</span>
+          <div className="flex items-center justify-between text-[10px] text-purple-300 px-0.5 gap-2">
+            <span className="truncate">
+              {!arbitrageMode ? (
+                <strong className="text-emerald-300">
+                  Using SPOT, not Convert - Fee 0.10%, Spread 0.05%
+                </strong>
+              ) : (
+                <>
+                  Mode : <strong className="text-emerald-300">SPOT BYBIT</strong> ·{' '}
+                  <span className="text-rose-300">Conversion interdite</span>
+                </>
+              )}
             </span>
-            <span>
+            <span className="shrink-0">
               {preparedCoin ? (
                 <strong className="text-emerald-300">
                   Prêt : {preparedCoin.symbol} ({preparedCoin.signalStrength})
@@ -518,7 +677,58 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
             )}
           </div>
 
-          {position && (
+          {openPositionTelemetry && (
+            <div className="p-2.5 rounded-xl bg-[#150D2E] border border-rose-500/45 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-[10px] font-mono-num">
+                <span className="font-black text-white">
+                  Trade ouvert : {openPositionTelemetry.symbol}/USDT ({openPositionTelemetry.sideLabel})
+                </span>
+                <span
+                  className={`font-black ${
+                    openPositionTelemetry.pnlPct >= 0 ? 'text-emerald-300' : 'text-rose-300'
+                  }`}
+                >
+                  {openPositionTelemetry.pnlPct >= 0 ? '+' : ''}
+                  {openPositionTelemetry.pnlPct.toFixed(2)}%
+                </span>
+              </div>
+              <div className="text-[10px] font-mono-num text-purple-100 leading-relaxed break-words">
+                Entry: ${formatCoinPrice(openPositionTelemetry.entryPrice)} | Current: $
+                {formatCoinPrice(openPositionTelemetry.currentPrice)} | Stop Loss: -2% at price $
+                {formatCoinPrice(openPositionTelemetry.stopLossPrice)} | Distance to SL:{' '}
+                <strong
+                  className={
+                    openPositionTelemetry.distanceToSlPct <= 0.6
+                      ? 'text-rose-400'
+                      : 'text-emerald-300'
+                  }
+                >
+                  {openPositionTelemetry.distanceToSlPct.toFixed(2)}%
+                </strong>
+              </div>
+              {/* Progress bar: Green to Red showing how close price is to -2% Stop Loss */}
+              <div className="space-y-1">
+                <div className="relative h-2.5 w-full rounded bg-gradient-to-r from-emerald-500 via-amber-400 to-rose-600 overflow-hidden">
+                  <div
+                    className="absolute top-0 bottom-0 w-1.5 bg-white shadow-[0_0_6px_#ffffff] rounded-sm -translate-x-1/2 transition-all duration-300"
+                    style={{
+                      left: `${Math.min(
+                        98,
+                        Math.max(2, ((2 - openPositionTelemetry.pnlPct) / 4) * 100)
+                      )}%`
+                    }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[9px] font-mono-num">
+                  <span className="text-emerald-300">+2.0% SAFE</span>
+                  <span className="text-amber-300">0.0%</span>
+                  <span className="text-rose-400 font-black">-2.0% STOP LOSS</span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {position && !openPositionTelemetry && (
             <div className="flex items-center justify-between text-[10px] font-mono-num text-amber-300 px-1">
               <span>Position active : {position.symbol}/USDT @ ${formatCoinPrice(position.entryPrice)}</span>
               <span>{position.amountUsdt.toFixed(2)} USDT</span>
@@ -552,9 +762,225 @@ export const BotExchangePanel: React.FC<BotExchangePanelProps> = ({
           }`}
         >
           {enabled ? <Square className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-          <span>{enabled ? 'ARRÊTER ROBOT ÉCHANGE' : 'DÉMARRER ROBOT ÉCHANGE'}</span>
+          <span>
+            {enabled
+              ? arbitrageMode
+                ? 'ARRÊTER ARBITRAGE A→B'
+                : 'ARRÊTER ROBOT ÉCHANGE'
+              : arbitrageMode
+              ? 'DÉMARRER ARBITRAGE A→B (AUTO)'
+              : 'DÉMARRER ROBOT ÉCHANGE'}
+          </span>
         </button>
       </div>
+
+      {/* SECTION OPPORTUNITÉS EN COURS (TEMPS RÉEL A: -3% -> B: +2% & PROFIT NET APRÈS FRAIS) */}
+      {arbitrageMode && (
+        <div className="p-3.5 rounded-2xl bg-[#150D2E] border-2 border-emerald-500/45 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="w-2 h-2 rounded-sm bg-emerald-400 animate-pulse shrink-0" />
+                <span className="font-black text-white text-xs tracking-wide uppercase truncate">
+                  Opportunités en cours
+                </span>
+              </div>
+              <span className="text-[10px] text-purple-300 block mt-0.5">
+                {eligibleMin1Count > 0
+                  ? `${eligibleMin1Count} paires éligibles (Min 1$) sur ${scannedPairsCount} paires Bybit`
+                  : 'Scan Bybit Spot réel (Ticker + Carnet + Volume)'}
+              </span>
+            </div>
+            <div className="text-right shrink-0">
+              <span className="font-mono-num font-black text-[10px] text-emerald-300 block">
+                {arbitrageOpportunities.filter(o => o.quality === 'FORT').length} PRÊT(S)
+              </span>
+              {opportunitiesUpdatedAt && (
+                <span className="font-mono-num text-[9px] text-purple-300/80 block">
+                  {new Date(opportunitiesUpdatedAt).toLocaleTimeString('fr-FR', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit'
+                  })}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {opportunitiesLoading && arbitrageOpportunities.length === 0 ? (
+            <div className="p-4 rounded-xl bg-[#100926] border border-purple-500/30 text-center text-[11px] text-purple-200">
+              Scan temps réel des opportunités A ({entryDropPct}%) → B (+{exitGainPct}%)...
+            </div>
+          ) : arbitrageOpportunities.length === 0 ? (
+            <div className="p-4 rounded-xl bg-[#100926] border border-purple-500/30 text-center text-[11px] text-purple-200 space-y-1">
+              <span className="font-bold text-white block">
+                Aucune paire confirmée pour le moment
+              </span>
+              <span className="text-[10px] text-purple-300 block">
+                Le robot surveille en continu les baisses A ≤ {entryDropPct}% et hausses B ≥ +{exitGainPct}% (Min 1$).
+              </span>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {arbitrageOpportunities.map(opp => {
+                const targetDropAbs = Math.max(0.5, Math.abs(entryDropPct));
+                const targetGainAbs = Math.max(0.5, Math.abs(exitGainPct));
+                const progressA = Math.min(
+                  100,
+                  Math.max(8, Math.round((Math.abs(Math.min(0, opp.coinA.dropPct)) / targetDropAbs) * 100))
+                );
+                const progressB = Math.min(
+                  100,
+                  Math.max(8, Math.round((Math.max(0, opp.coinB.gainPct) / targetGainAbs) * 100))
+                );
+                const isProfitPositive = opp.netSpreadPct > 0;
+                const cardBorder = opp.isActivePair
+                  ? 'border-emerald-400 bg-[#1B1040] shadow-[0_0_16px_rgba(16,185,129,0.2)]'
+                  : opp.quality === 'FORT'
+                  ? 'border-emerald-500/60 bg-[#100926]'
+                  : opp.quality === 'MOYEN'
+                  ? 'border-amber-400/50 bg-[#100926]'
+                  : 'border-purple-500/30 bg-[#100926]';
+
+                const statusBadgeStyle = opp.isActivePair
+                  ? 'bg-emerald-500 text-slate-950 border-emerald-300'
+                  : opp.quality === 'FORT'
+                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/60'
+                  : opp.quality === 'MOYEN'
+                  ? 'bg-amber-500/20 text-amber-300 border-amber-400/60'
+                  : 'bg-purple-500/20 text-purple-200 border-purple-400/40';
+
+                const statusBadgeText = opp.isActivePair
+                  ? 'EN COURS'
+                  : opp.quality === 'FORT'
+                  ? 'SIGNAL FORT'
+                  : opp.quality === 'MOYEN'
+                  ? 'APPROCHE'
+                  : 'VEILLE';
+
+                return (
+                  <button
+                    key={opp.id}
+                    type="button"
+                    onClick={() => setFocusedSymbol(opp.coinB.symbol)}
+                    className={`w-full text-left p-3 rounded-xl border transition hover:border-emerald-400/80 space-y-2.5 ${cardBorder}`}
+                  >
+                    {/* Top row: Pair header + status badge + net profit */}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className={`px-1.5 py-0.5 rounded text-[9px] font-black border shrink-0 ${statusBadgeStyle}`}>
+                          {statusBadgeText}
+                        </span>
+                        <span className="font-mono-num font-black text-white text-xs truncate">
+                          {opp.coinA.symbol} → {opp.coinB.symbol}
+                        </span>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <span
+                          className={`font-mono-num font-black text-xs block ${
+                            isProfitPositive ? 'text-emerald-400' : 'text-rose-400'
+                          }`}
+                        >
+                          {isProfitPositive ? '+' : ''}
+                          {opp.netSpreadPct.toFixed(2)}% net
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Middle row: Coin A (-3%) -> Coin B (+2%) visual progress bars */}
+                    <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
+                      {/* Coin A */}
+                      <div className="p-2 rounded-lg bg-[#160D33] border border-rose-500/30 space-y-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="flex items-center gap-1 font-black text-[11px] text-white">
+                            <TrendingDown className="w-3 h-3 text-rose-400 shrink-0" />
+                            <span>A: {opp.coinA.symbol}</span>
+                          </span>
+                          <span
+                            className={`font-mono-num font-black text-[11px] ${
+                              opp.coinA.isReady ? 'text-emerald-300' : 'text-rose-300'
+                            }`}
+                          >
+                            {opp.coinA.dropPct.toFixed(2)}%
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded bg-[#0B061B] overflow-hidden">
+                          <div
+                            className={`h-full transition-all ${
+                              opp.coinA.isReady ? 'bg-emerald-400' : 'bg-rose-400'
+                            }`}
+                            style={{ width: `${progressA}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between text-[9px] font-mono-num text-purple-300">
+                          <span>Cible {entryDropPct}%</span>
+                          <span>${formatCoinPrice(opp.coinA.price)}</span>
+                        </div>
+                      </div>
+
+                      {/* Arrow connector */}
+                      <div className="flex flex-col items-center justify-center gap-0.5 px-0.5">
+                        <ArrowRight
+                          className={`w-4 h-4 ${
+                            opp.quality === 'FORT' || opp.isActivePair
+                              ? 'text-emerald-400'
+                              : 'text-purple-300'
+                          }`}
+                        />
+                        <span className="text-[8px] font-mono-num font-black text-emerald-300">
+                          {opp.usesDirectPair ? 'SPOT A/B' : 'SPOT'}
+                        </span>
+                      </div>
+
+                      {/* Coin B */}
+                      <div className="p-2 rounded-lg bg-[#160D33] border border-emerald-500/30 space-y-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="flex items-center gap-1 font-black text-[11px] text-white">
+                            <TrendingUp className="w-3 h-3 text-emerald-400 shrink-0" />
+                            <span>B: {opp.coinB.symbol}</span>
+                          </span>
+                          <span
+                            className={`font-mono-num font-black text-[11px] ${
+                              opp.coinB.isReady ? 'text-emerald-300' : 'text-amber-300'
+                            }`}
+                          >
+                            +{opp.coinB.gainPct.toFixed(2)}%
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded bg-[#0B061B] overflow-hidden">
+                          <div
+                            className={`h-full transition-all ${
+                              opp.coinB.isReady ? 'bg-emerald-400' : 'bg-amber-400'
+                            }`}
+                            style={{ width: `${progressB}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between text-[9px] font-mono-num text-purple-300">
+                          <span>Cible +{exitGainPct}%</span>
+                          <span>${formatCoinPrice(opp.coinB.price)}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Footer row: Profit net estimé après frais Spot + Spread réel */}
+                    <div className="flex items-center justify-between gap-2 pt-1 border-t border-purple-500/20 text-[10px]">
+                      <span className="text-purple-300 truncate">
+                        {opp.usesDirectPair ? 'Spot Direct A/B (0.10%)' : 'Spot 0.10%×2'} · Spread{' '}
+                        {(opp.totalSpreadPct ?? opp.coinA.spreadPct + opp.coinB.spreadPct).toFixed(2)}%
+                      </span>
+                      <span className="font-mono-num font-black text-emerald-300 shrink-0">
+                        Profit estimé : {opp.estimatedNetProfitUsd >= 0 ? '+' : ''}$
+                        {opp.estimatedNetProfitUsd.toFixed(3)} ({opp.estimatedNetProfitAr >= 0 ? '+' : ''}
+                        {opp.estimatedNetProfitAr.toLocaleString('fr-FR')} Ar)
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 4. RECHERCHE + LISTE DE TOUTES LES PAIRES BYBIT (MULTI-SÉLECTION) */}
       <div className="p-3.5 rounded-2xl bg-[#150D2E] border border-[#8B5CF6]/45 space-y-2.5">

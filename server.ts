@@ -1040,16 +1040,25 @@ async function executeSingleSponsorSpotOrder(
   provider: BrokerExchangeId,
   side: 'BUY' | 'SELL',
   baseSym: string,
-  orderAmount: number
+  orderAmount: number,
+  opts?: {
+    quoteSym?: string;
+    baseDecimals?: number;
+    quoteDecimals?: number;
+    clampSellToAvailable?: boolean;
+  }
 ): Promise<{
   ok: boolean;
   insufficientLiquidity: boolean;
+  minLimitExceeded?: boolean;
+  executedQty?: number;
   reason?: string;
   orderId?: string;
 }> {
+  const quoteSym = String(opts?.quoteSym || 'USDT').toUpperCase().trim() || 'USDT';
   const sponsorUpper = provider.toUpperCase() as 'BYBIT' | 'OKX' | 'BINANCE';
-  const requiredAsset = side === 'BUY' ? 'USDT' : baseSym.toUpperCase();
-  const pair = `${baseSym.toUpperCase()}/USDT`;
+  const requiredAsset = side === 'BUY' ? quoteSym : baseSym.toUpperCase();
+  const pair = `${baseSym.toUpperCase()}/${quoteSym}`;
 
   const bal = await checkSponsorAssetBalance(provider, requiredAsset);
   if (bal.source === 'none') {
@@ -1078,15 +1087,20 @@ async function executeSingleSponsorSpotOrder(
     return { ok: false, insufficientLiquidity: true, reason: bal.reason };
   }
 
-  if (bal.available < orderAmount) {
+  let effectiveOrderAmount = orderAmount;
+  if (side === 'SELL' && opts?.clampSellToAvailable && bal.available > 0 && bal.available < effectiveOrderAmount) {
+    effectiveOrderAmount = bal.available;
+  }
+
+  if (bal.available < effectiveOrderAmount) {
     recordSponsorLiquidityAlert({
       sponsor: sponsorUpper,
       side,
       asset: requiredAsset,
       pair,
-      requiredAmount: orderAmount,
+      requiredAmount: effectiveOrderAmount,
       availableAmount: bal.available,
-      reason: `Solde sponsor ${requiredAsset} (${bal.available}) inférieur au besoin (${orderAmount}).`
+      reason: `Solde sponsor ${requiredAsset} (${bal.available}) inférieur au besoin (${effectiveOrderAmount}).`
     });
     return {
       ok: false,
@@ -1102,12 +1116,23 @@ async function executeSingleSponsorSpotOrder(
     if (provider === 'bybit') {
       const ts = String(Date.now());
       const recvWindow = '5000';
+      const qDec = Math.min(4, Math.max(0, opts?.quoteDecimals ?? 2));
+      const bDec = Math.min(8, Math.max(0, opts?.baseDecimals ?? 6));
+      const floorStep = (val: number, dec: number): string => {
+        if (!Number.isFinite(val) || val <= 0) return '0';
+        const factor = Math.pow(10, dec);
+        return (Math.floor(val * factor + 1e-10) / factor).toFixed(dec).replace(/\.?0+$/, '');
+      };
+      const formattedQty =
+        side === 'BUY'
+          ? formatOrderQty(effectiveOrderAmount, qDec)
+          : floorStep(effectiveOrderAmount, bDec);
       const payload = {
         category: 'spot',
-        symbol: `${baseSym.toUpperCase()}USDT`,
+        symbol: `${baseSym.toUpperCase()}${quoteSym}`,
         side: side === 'BUY' ? 'Buy' : 'Sell',
         orderType: 'Market',
-        qty: side === 'BUY' ? formatOrderQty(orderAmount, 2) : formatOrderQty(orderAmount, 6),
+        qty: formattedQty,
         marketUnit: side === 'BUY' ? 'quoteCoin' : 'baseCoin'
       };
       const rawBody = JSON.stringify(payload);
@@ -1136,26 +1161,43 @@ async function executeSingleSponsorSpotOrder(
       if (!r.ok || data?.retCode !== 0) {
         const msg = String(data?.retMsg || 'Erreur ordre Bybit.');
         const code = Number(data?.retCode);
+        const isMinLimitErr =
+          code === 170140 ||
+          code === 170136 ||
+          code === 170137 ||
+          /lower limit|min.*order|order value exceeded|qty.*too small/i.test(msg);
         const isLiqErr =
-          code === 170131 ||
-          code === 110007 ||
-          code === 170033 ||
-          code === 170132 ||
-          /insufficient|balance/i.test(msg);
+          !isMinLimitErr &&
+          (code === 170131 ||
+            code === 110007 ||
+            code === 170033 ||
+            code === 170132 ||
+            /insufficient|balance/i.test(msg));
         if (isLiqErr) {
           recordSponsorLiquidityAlert({
             sponsor: 'BYBIT',
             side,
             asset: requiredAsset,
             pair,
-            requiredAmount: orderAmount,
+            requiredAmount: effectiveOrderAmount,
             availableAmount: bal.available,
             reason: msg
           });
         }
-        return { ok: false, insufficientLiquidity: isLiqErr, reason: msg };
+        return {
+          ok: false,
+          insufficientLiquidity: isLiqErr,
+          minLimitExceeded: isMinLimitErr,
+          reason: isMinLimitErr ? 'Minimum Bybit supérieur à 1$ — Paire ignorée' : msg
+        };
       }
-      return { ok: true, insufficientLiquidity: false, orderId: data.result?.orderId };
+      return {
+        ok: true,
+        insufficientLiquidity: false,
+        minLimitExceeded: false,
+        executedQty: Number(formattedQty) || effectiveOrderAmount,
+        orderId: data.result?.orderId
+      };
     }
 
     if (provider === 'okx') {
@@ -6851,7 +6893,7 @@ export function createSalomaApiApp() {
     pairs: BotExchangePairRow[];
   }> {
     const now = Date.now();
-    if (botExchangePairsCache && now - botExchangePairsCache.ts < 3000) {
+    if (botExchangePairsCache && now - botExchangePairsCache.ts < 1800) {
       return { source: botExchangePairsCache.source, pairs: botExchangePairsCache.pairs };
     }
 
@@ -7817,6 +7859,1899 @@ export function createSalomaApiApp() {
     } catch (err) {
       res.status(503).json({
         error: err instanceof Error ? err.message : 'Erreur exécution Robot Échange.'
+      });
+    }
+  });
+
+  // ========================================================
+  // 4D. ARBITRAGE A -> B 100% AUTOMATIQUE (MIN 1$ — REAL BYBIT ONLY)
+  // ========================================================
+
+  interface BybitSpotInstrumentRule {
+    symbol: string;
+    bybitSymbol: string;
+    minOrderAmt: number;
+    maxOrderAmt: number;
+    minOrderQty: number;
+    baseDecimals: number;
+    quoteDecimals: number;
+  }
+
+  interface RealOrderbookCheck {
+    bestBid: number;
+    bestAsk: number;
+    midPrice: number;
+    spreadPct: number;
+    bidDepthUsdt: number;
+    askDepthUsdt: number;
+    isRealLiquid: boolean;
+  }
+
+  interface ArbitrageEvaluatedCoin {
+    symbol: string;
+    pair: string;
+    livePrice: number;
+    change24hPct: number;
+    turnover24h: number;
+    dropFromHighPct: number;
+    riseFromLowPct: number;
+    shortMomentumPct: number;
+    volumeRatio: number;
+    nonZeroVolCandles: number;
+    isTurbulent: boolean;
+    turbulenceReason: string | null;
+    isValidA: boolean;
+    isValidB: boolean;
+    scoreA: number;
+    scoreB: number;
+    rule: BybitSpotInstrumentRule;
+    orderbook: RealOrderbookCheck;
+    candles: BotExchangeCandle[];
+  }
+
+  interface ArbitrageStatePayload {
+    phase: 'SCANNING' | 'HOLDING_A' | 'HOLDING_B' | 'SLEEP_30M';
+    loopCount: number;
+    coinA: {
+      symbol: string;
+      entryPrice: number;
+      qty: number;
+      amountUsdt: number;
+      dropPct: number;
+      spreadPct: number;
+      turnover24h: number;
+      openedAt: number;
+    } | null;
+    coinB: {
+      symbol: string;
+      entryPrice: number;
+      qty: number;
+      amountUsdt: number;
+      change24hPct: number;
+      spreadPct: number;
+      turnover24h: number;
+      openedAt: number;
+      peakPnlPct?: number;
+    } | null;
+    spreadNetPct: number;
+    lastPairKey: string | null;
+  }
+
+  let bybitSpotInstrumentsCache: {
+    ts: number;
+    map: Map<string, BybitSpotInstrumentRule>;
+  } | null = null;
+
+  // Cooldown map for symbols whose Bybit min order exceeds 1$ (silently skipped, never exposed to UI)
+  const arbitrageExcludedHighMinCoins = new Map<string, number>();
+
+  function countDecimalsFromStep(stepStr: unknown, fallback = 4): number {
+    const clean = String(stepStr || '').trim();
+    if (!clean || !clean.includes('.')) return clean === '1' ? 0 : fallback;
+    const dec = clean.split('.')[1]?.replace(/0+$/, '') || '';
+    return Math.min(8, Math.max(0, dec.length));
+  }
+
+  interface BybitSpotDirectCrossPair {
+    bybitSymbol: string;
+    baseCoin: string;
+    quoteCoin: string;
+    baseDecimals: number;
+    quoteDecimals: number;
+    minOrderQty: number;
+  }
+
+  let bybitSpotDirectCrossPairsCache: {
+    ts: number;
+    map: Map<string, BybitSpotDirectCrossPair>;
+  } | null = null;
+
+  async function fetchBybitSpotInstrumentsMin1Usdt(): Promise<Map<string, BybitSpotInstrumentRule>> {
+    const now = Date.now();
+    if (bybitSpotInstrumentsCache && now - bybitSpotInstrumentsCache.ts < 5 * 60_000) {
+      return bybitSpotInstrumentsCache.map;
+    }
+    const domains = ['https://api.bybit.com', 'https://api.bytick.com'];
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
+    try {
+      for (const baseUrl of domains) {
+        try {
+          const r = await fetch(`${baseUrl}/v5/market/instruments-info?category=spot&limit=1000`, {
+            headers: { Accept: 'application/json', 'User-Agent': 'SalomaTradingPlatform/1.0' },
+            signal: controller.signal
+          });
+          if (!r.ok) continue;
+          const j = (await r.json()) as {
+            retCode?: number;
+            result?: {
+              list?: Array<{
+                symbol?: string;
+                baseCoin?: string;
+                quoteCoin?: string;
+                status?: string;
+                lotSizeFilter?: {
+                  basePrecision?: string;
+                  quotePrecision?: string;
+                  minOrderQty?: string;
+                  minOrderAmt?: string;
+                  maxOrderAmt?: string;
+                };
+              }>;
+            };
+          };
+          if (j?.retCode === 0 && Array.isArray(j?.result?.list) && j.result.list.length > 0) {
+            const map = new Map<string, BybitSpotInstrumentRule>();
+            const crossMap = new Map<string, BybitSpotDirectCrossPair>();
+            for (const item of j.result.list) {
+              if (String(item.status || '') !== 'Trading') continue;
+              const base = String(item.baseCoin || '').toUpperCase().trim();
+              const quote = String(item.quoteCoin || '').toUpperCase().trim();
+              if (!base || !quote) continue;
+              const baseDecimals = countDecimalsFromStep(item.lotSizeFilter?.basePrecision, 4);
+              const quoteDecimals = Math.min(4, countDecimalsFromStep(item.lotSizeFilter?.quotePrecision, 2));
+              const minOrderQty = parseFloat(item.lotSizeFilter?.minOrderQty || '') || 0;
+
+              if (quote !== 'USDT') {
+                if (!BOT3_IGNORED_STABLE_BASES.has(base) && !BOT3_IGNORED_STABLE_BASES.has(quote)) {
+                  crossMap.set(`${base}/${quote}`, {
+                    bybitSymbol: String(item.symbol || `${base}${quote}`),
+                    baseCoin: base,
+                    quoteCoin: quote,
+                    baseDecimals,
+                    quoteDecimals,
+                    minOrderQty
+                  });
+                }
+                continue;
+              }
+
+              if (BOT3_IGNORED_STABLE_BASES.has(base)) continue;
+              const minOrderAmt = parseFloat(item.lotSizeFilter?.minOrderAmt || '') || 0;
+              // Règle Minimum 1$ : ignorer toute paire qui exige > 1 USDT
+              if (minOrderAmt > 1.0) continue;
+              const maxOrderAmt = parseFloat(item.lotSizeFilter?.maxOrderAmt || '') || 1_000_000;
+              map.set(base, {
+                symbol: base,
+                bybitSymbol: String(item.symbol || `${base}USDT`),
+                minOrderAmt,
+                maxOrderAmt,
+                minOrderQty,
+                baseDecimals,
+                quoteDecimals
+              });
+            }
+            if (map.size > 0) {
+              bybitSpotInstrumentsCache = { ts: now, map };
+              bybitSpotDirectCrossPairsCache = { ts: now, map: crossMap };
+              return map;
+            }
+          }
+        } catch {
+          // try mirror domain
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    return bybitSpotInstrumentsCache?.map || new Map<string, BybitSpotInstrumentRule>();
+  }
+
+  async function fetchRealBybitCandlesStrict(
+    baseSym: string,
+    interval = '1',
+    limit = 30
+  ): Promise<BotExchangeCandle[] | null> {
+    const pairSym = `${baseSym.toUpperCase().trim()}USDT`;
+    const domains = ['https://api.bybit.com', 'https://api.bytick.com'];
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    try {
+      for (const baseUrl of domains) {
+        try {
+          const r = await fetch(
+            `${baseUrl}/v5/market/kline?category=spot&symbol=${encodeURIComponent(pairSym)}&interval=${encodeURIComponent(interval)}&limit=${limit}`,
+            {
+              headers: { Accept: 'application/json', 'User-Agent': 'SalomaTradingPlatform/1.0' },
+              signal: controller.signal
+            }
+          );
+          if (!r.ok) continue;
+          const j = (await r.json()) as {
+            retCode?: number;
+            result?: { list?: unknown[] };
+          };
+          if (j?.retCode === 0 && Array.isArray(j?.result?.list) && j.result.list.length >= 10) {
+            const rows = [...j.result.list].reverse();
+            const parsed: BotExchangeCandle[] = [];
+            for (const row of rows) {
+              if (!Array.isArray(row) || row.length < 6) continue;
+              const t = Number(row[0]) || 0;
+              const o = Number(row[1]);
+              const h = Number(row[2]);
+              const l = Number(row[3]);
+              const c = Number(row[4]);
+              const v = Number(row[5]);
+              if (
+                t > 0 &&
+                Number.isFinite(o) &&
+                Number.isFinite(h) &&
+                Number.isFinite(l) &&
+                Number.isFinite(c) &&
+                Number.isFinite(v) &&
+                o > 0 &&
+                c > 0
+              ) {
+                parsed.push({ time: t, open: o, high: h, low: l, close: c, volume: v });
+              }
+            }
+            if (parsed.length >= 10) return parsed;
+          }
+        } catch {
+          // try mirror
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    return null;
+  }
+
+  async function fetchRealBybitOrderbook(
+    baseSym: string,
+    quoteSym = 'USDT',
+    basePriceUsdMultiplier = 1
+  ): Promise<RealOrderbookCheck | null> {
+    const pairSym = `${baseSym.toUpperCase().trim()}${quoteSym.toUpperCase().trim()}`;
+    const domains = ['https://api.bybit.com', 'https://api.bytick.com'];
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    try {
+      for (const baseUrl of domains) {
+        try {
+          const r = await fetch(
+            `${baseUrl}/v5/market/orderbook?category=spot&symbol=${encodeURIComponent(pairSym)}&limit=10`,
+            {
+              headers: { Accept: 'application/json', 'User-Agent': 'SalomaTradingPlatform/1.0' },
+              signal: controller.signal
+            }
+          );
+          if (!r.ok) continue;
+          const j = (await r.json()) as {
+            retCode?: number;
+            result?: { b?: Array<[string, string]>; a?: Array<[string, string]> };
+          };
+          const bids = j?.result?.b || [];
+          const asks = j?.result?.a || [];
+          if (j?.retCode === 0 && bids.length >= 3 && asks.length >= 3) {
+            const bestBid = parseFloat(bids[0]?.[0] || '') || 0;
+            const bestAsk = parseFloat(asks[0]?.[0] || '') || 0;
+            if (bestBid <= 0 || bestAsk <= bestBid) return null;
+            const midPrice = (bestBid + bestAsk) / 2;
+            const spreadPct = Number((((bestAsk - bestBid) / bestBid) * 100).toFixed(4));
+            const bidDepthUsdt =
+              bids
+                .slice(0, 5)
+                .reduce((acc, lvl) => acc + (parseFloat(lvl[0]) || 0) * (parseFloat(lvl[1]) || 0), 0) *
+              basePriceUsdMultiplier;
+            const askDepthUsdt =
+              asks
+                .slice(0, 5)
+                .reduce((acc, lvl) => acc + (parseFloat(lvl[0]) || 0) * (parseFloat(lvl[1]) || 0), 0) *
+              basePriceUsdMultiplier;
+            // Règle stricte SPOT : rejeter tout spread > 0.30%
+            const isRealLiquid =
+              spreadPct > 0 &&
+              spreadPct <= 0.3 &&
+              bidDepthUsdt >= 15 &&
+              askDepthUsdt >= 15;
+            return {
+              bestBid,
+              bestAsk,
+              midPrice,
+              spreadPct,
+              bidDepthUsdt: Number(bidDepthUsdt.toFixed(2)),
+              askDepthUsdt: Number(askDepthUsdt.toFixed(2)),
+              isRealLiquid
+            };
+          }
+        } catch {
+          // try mirror
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    return null;
+  }
+
+  async function evaluateArbitrageCoin(
+    ticker: BotExchangePairRow,
+    rule: BybitSpotInstrumentRule,
+    entryDropPct: number,
+    exitGainPct: number
+  ): Promise<ArbitrageEvaluatedCoin | null> {
+    if (ticker.turnover24h < 100_000 || ticker.price <= 0) return null;
+    const [candles, orderbook] = await Promise.all([
+      fetchRealBybitCandlesStrict(ticker.symbol, '1', 24),
+      fetchRealBybitOrderbook(ticker.symbol)
+    ]);
+    if (!candles || candles.length < 10 || !orderbook || !orderbook.isRealLiquid) return null;
+
+    // Vérifier prix Spot réel vs ticker / prix implicite (si écart > 0.3%, REJETER)
+    const tickerMidDiffPct =
+      orderbook.midPrice > 0
+        ? Math.abs((ticker.price - orderbook.midPrice) / orderbook.midPrice) * 100
+        : 99;
+    if (tickerMidDiffPct > 0.3 || orderbook.spreadPct > 0.3) return null;
+
+    const recent = candles.slice(-16);
+    const last = recent[recent.length - 1];
+    const prev = recent[recent.length - 2] || last;
+    const prev3 = recent[Math.max(0, recent.length - 4)] || recent[0];
+
+    // Anti wash-trading: au moins 8 bougies sur 10 doivent avoir un vrai volume > 0
+    const last10 = recent.slice(-10);
+    const nonZeroVolCandles = last10.filter(c => c.volume > 0).length;
+    if (nonZeroVolCandles < 8 || last.volume <= 0) return null;
+
+    const priorForVol = recent.slice(Math.max(0, recent.length - 11), recent.length - 1);
+    const avgVol =
+      priorForVol.length > 0
+        ? priorForVol.reduce((acc, c) => acc + c.volume, 0) / priorForVol.length
+        : last.volume;
+    const recentVol = Math.max(last.volume, prev.volume);
+    const volumeRatio = avgVol > 0 ? Number((recentVol / avgVol).toFixed(2)) : 0;
+    if (volumeRatio < 0.75) return null;
+
+    const recentHigh = Math.max(...recent.map(c => c.high));
+    const recentLow = Math.min(...recent.map(c => c.low));
+    const klineDrop = recentHigh > 0 ? ((last.close - recentHigh) / recentHigh) * 100 : 0;
+    const dropFromHighPct = Number(
+      (ticker.change24hPct < 0 ? Math.min(klineDrop, ticker.change24hPct) : klineDrop).toFixed(2)
+    );
+    const klineRise = recentLow > 0 ? ((last.close - recentLow) / recentLow) * 100 : 0;
+    const riseFromLowPct = Number(
+      (ticker.change24hPct > 0 ? Math.max(klineRise, ticker.change24hPct) : klineRise).toFixed(2)
+    );
+    const shortMomentumPct = Number(
+      (prev3.close > 0 ? ((last.close - prev3.close) / prev3.close) * 100 : 0).toFixed(2)
+    );
+
+    const lastBarRangePct = last.close > 0 ? ((last.high - last.low) / last.close) * 100 : 99;
+    const stepMovePct = prev.close > 0 ? ((last.close - prev.close) / prev.close) * 100 : 0;
+    const isFallingKnife =
+      last.close < last.open && last.close < prev.close && prev.close < prev3.close && stepMovePct < -0.5;
+
+    let turbulenceReason: string | null = null;
+    if (orderbook.spreadPct > 0.3) turbulenceReason = 'Spread > 0.30%';
+    else if (lastBarRangePct > 4.2) turbulenceReason = 'Saut violent de bougie';
+    else if (Math.abs(stepMovePct) > 2.4) turbulenceReason = 'Mouvement erratique';
+    else if (isFallingKnife) turbulenceReason = 'Chute continue';
+    else if (volumeRatio < 0.8) turbulenceReason = 'Volume en chute';
+
+    const isTurbulent = Boolean(turbulenceReason);
+
+    const isStabilizingA =
+      !isTurbulent &&
+      last.close >= prev.close * 0.998 &&
+      (last.close >= last.open * 0.999 || shortMomentumPct > -0.35);
+
+    const isValidA =
+      !isTurbulent &&
+      dropFromHighPct <= entryDropPct &&
+      isStabilizingA &&
+      volumeRatio >= 0.85;
+
+    const isValidB =
+      !isTurbulent &&
+      riseFromLowPct >= exitGainPct &&
+      shortMomentumPct > 0.02 &&
+      last.close >= prev.close * 0.997 &&
+      volumeRatio >= 0.85;
+
+    const scoreA =
+      Math.min(50, Math.abs(dropFromHighPct) * 8) +
+      Math.min(25, volumeRatio * 12) +
+      Math.max(0, 25 - orderbook.spreadPct * 50);
+
+    const scoreB =
+      Math.min(45, riseFromLowPct * 7) +
+      Math.min(30, Math.max(0, shortMomentumPct) * 20) +
+      Math.min(25, volumeRatio * 10);
+
+    return {
+      symbol: ticker.symbol,
+      pair: ticker.pair,
+      livePrice: orderbook.midPrice,
+      change24hPct: ticker.change24hPct,
+      turnover24h: ticker.turnover24h,
+      dropFromHighPct,
+      riseFromLowPct,
+      shortMomentumPct,
+      volumeRatio,
+      nonZeroVolCandles,
+      isTurbulent,
+      turbulenceReason,
+      isValidA,
+      isValidB,
+      scoreA: Number(scoreA.toFixed(2)),
+      scoreB: Number(scoreB.toFixed(2)),
+      rule,
+      orderbook,
+      candles
+    };
+  }
+
+  function computeArbitrageNetSpreadPct(
+    coinA: ArbitrageEvaluatedCoin,
+    coinB: ArbitrageEvaluatedCoin,
+    usesDirectSpotPair = false
+  ): number {
+    const combinedSpreadPct = coinA.orderbook.spreadPct + coinB.orderbook.spreadPct;
+    // Si spread > 0.30% -> REJETER le trade (protection stricte anti-spread Convert/illiquide)
+    if (
+      coinA.orderbook.spreadPct > 0.3 ||
+      coinB.orderbook.spreadPct > 0.3 ||
+      combinedSpreadPct > 0.3
+    ) {
+      return -9.99;
+    }
+    // Frais Spot Bybit réels = 0.10% par ordre (0.20% pour 2 ordres A/USDT + B/USDT, ou 0.10% si paire directe A/B)
+    const spotFeeTotalPct = usesDirectSpotPair ? 0.1 : 0.2;
+    const grossEdgePct =
+      Math.abs(coinA.dropFromHighPct) * 0.28 +
+      Math.max(0, coinB.shortMomentumPct) * 0.85 +
+      Math.min(3.0, Math.max(0, coinB.riseFromLowPct) * 0.24);
+    return Number((grossEdgePct - spotFeeTotalPct - combinedSpreadPct).toFixed(2));
+  }
+
+  interface ArbitrageOpportunityItem {
+    id: string;
+    coinA: {
+      symbol: string;
+      pair: string;
+      price: number;
+      dropPct: number;
+      volumeRatio: number;
+      spreadPct: number;
+      turnover24h: number;
+      isTurbulent: boolean;
+      isReady: boolean;
+    };
+    coinB: {
+      symbol: string;
+      pair: string;
+      price: number;
+      gainPct: number;
+      shortMomentumPct: number;
+      volumeRatio: number;
+      spreadPct: number;
+      turnover24h: number;
+      isTurbulent: boolean;
+      isReady: boolean;
+    };
+    netSpreadPct: number;
+    spotFeePct: number;
+    totalSpreadPct: number;
+    usesDirectPair: boolean;
+    estimatedNetProfitUsd: number;
+    estimatedNetProfitAr: number;
+    quality: 'FORT' | 'MOYEN' | 'SURVEILLANCE';
+    isActivePair: boolean;
+    realConfirmed: boolean;
+    updatedAt: number;
+  }
+
+  function buildArbitrageOpportunities(
+    evaluatedList: ArbitrageEvaluatedCoin[],
+    tradeAmountUsdt: number,
+    activePairKey?: string | null
+  ): ArbitrageOpportunityItem[] {
+    const cleanList = evaluatedList.filter(
+      c => !c.isTurbulent && c.livePrice > 0 && c.orderbook.spreadPct <= 0.3
+    );
+    const poolA = [
+      ...cleanList.filter(c => c.isValidA).sort((a, b) => b.scoreA - a.scoreA),
+      ...cleanList
+        .filter(c => !c.isValidA && c.dropFromHighPct < 0)
+        .sort((a, b) => a.dropFromHighPct - b.dropFromHighPct || b.volumeRatio - a.volumeRatio)
+    ].slice(0, 6);
+
+    const poolB = [
+      ...cleanList.filter(c => c.isValidB).sort((a, b) => b.scoreB - a.scoreB),
+      ...cleanList
+        .filter(c => !c.isValidB && c.riseFromLowPct > 0 && c.shortMomentumPct >= -0.05)
+        .sort((a, b) => b.riseFromLowPct - a.riseFromLowPct || b.shortMomentumPct - a.shortMomentumPct)
+    ].slice(0, 6);
+
+    const nowMs = Date.now();
+    const seen = new Set<string>();
+    const results: ArbitrageOpportunityItem[] = [];
+    const safeStakeUsdt = Math.max(1.0, Number(tradeAmountUsdt) || 1.0);
+
+    for (const a of poolA) {
+      for (const b of poolB) {
+        if (a.symbol === b.symbol) continue;
+        const id = `${a.symbol}->${b.symbol}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+
+        const usesDirectPair = Boolean(bybitSpotDirectCrossPairsCache?.map.has(`${a.symbol}/${b.symbol}`));
+        const totalSpreadPct = Number((a.orderbook.spreadPct + b.orderbook.spreadPct).toFixed(2));
+        if (totalSpreadPct > 0.3) continue;
+
+        const netSpreadPct = computeArbitrageNetSpreadPct(a, b, usesDirectPair);
+        const spotFeePct = usesDirectPair ? 0.1 : 0.2;
+        const quality: ArbitrageOpportunityItem['quality'] =
+          a.isValidA && b.isValidB && netSpreadPct > 1.0
+            ? 'FORT'
+            : (a.isValidA || b.isValidB) && netSpreadPct >= 0.45
+            ? 'MOYEN'
+            : 'SURVEILLANCE';
+
+        const estimatedNetProfitUsd = Number(((safeStakeUsdt * netSpreadPct) / 100).toFixed(4));
+        const estimatedNetProfitAr = Math.round(estimatedNetProfitUsd * USD_TO_MGA);
+
+        results.push({
+          id,
+          coinA: {
+            symbol: a.symbol,
+            pair: a.pair,
+            price: a.livePrice,
+            dropPct: a.dropFromHighPct,
+            volumeRatio: a.volumeRatio,
+            spreadPct: a.orderbook.spreadPct,
+            turnover24h: a.turnover24h,
+            isTurbulent: a.isTurbulent,
+            isReady: a.isValidA
+          },
+          coinB: {
+            symbol: b.symbol,
+            pair: b.pair,
+            price: b.livePrice,
+            gainPct: b.riseFromLowPct,
+            shortMomentumPct: b.shortMomentumPct,
+            volumeRatio: b.volumeRatio,
+            spreadPct: b.orderbook.spreadPct,
+            turnover24h: b.turnover24h,
+            isTurbulent: b.isTurbulent,
+            isReady: b.isValidB
+          },
+          netSpreadPct,
+          spotFeePct,
+          totalSpreadPct,
+          usesDirectPair,
+          estimatedNetProfitUsd,
+          estimatedNetProfitAr,
+          quality,
+          isActivePair: Boolean(activePairKey && activePairKey === id),
+          realConfirmed: a.orderbook.isRealLiquid && b.orderbook.isRealLiquid,
+          updatedAt: nowMs
+        });
+      }
+    }
+
+    const rankQuality = (q: ArbitrageOpportunityItem['quality']) =>
+      q === 'FORT' ? 3 : q === 'MOYEN' ? 2 : 1;
+
+    return results
+      .sort((x, y) => {
+        if (x.isActivePair !== y.isActivePair) return x.isActivePair ? -1 : 1;
+        const rq = rankQuality(y.quality) - rankQuality(x.quality);
+        if (rq !== 0) return rq;
+        return y.netSpreadPct - x.netSpreadPct;
+      })
+      .slice(0, 8);
+  }
+
+  app.get('/api/bot-exchange/arbitrage-opportunities', requireAuth, requireVerified, async (req: AuthedRequest, res: Response) => {
+    try {
+      const entryDropPct = -Math.min(25, Math.max(0.5, Math.abs(Number(req.query.entryDropPct ?? -3))));
+      const exitGainPct = Math.min(30, Math.max(0.5, Math.abs(Number(req.query.exitGainPct ?? 2))));
+      const amountUsdt = Math.max(1.0, Number(req.query.amountUsdt ?? 1.0) || 1.0);
+      const activePairKey = req.query.activePairKey ? String(req.query.activePairKey) : null;
+      const nowMs = Date.now();
+
+      for (const [sym, exp] of arbitrageExcludedHighMinCoins.entries()) {
+        if (exp <= nowMs) arbitrageExcludedHighMinCoins.delete(sym);
+      }
+
+      const [market, instrumentsMap] = await Promise.all([
+        fetchAllBybitSpotPairsForExchange(),
+        fetchBybitSpotInstrumentsMin1Usdt()
+      ]);
+
+      if (market.source !== 'bybit_spot' || market.pairs.length === 0 || instrumentsMap.size === 0) {
+        res.json({
+          ok: true,
+          source: market.source,
+          scannedCount: market.pairs.length,
+          eligibleMin1Count: 0,
+          opportunities: [],
+          updatedAt: new Date().toISOString()
+        });
+        return;
+      }
+
+      const eligibleTickers = market.pairs.filter(p => {
+        if (arbitrageExcludedHighMinCoins.has(p.symbol)) return false;
+        const rule = instrumentsMap.get(p.symbol);
+        return Boolean(rule && rule.minOrderAmt <= 1.0 && p.turnover24h >= 100_000 && p.price > 0);
+      });
+
+      const candidatesARaw = eligibleTickers
+        .filter(p => p.change24hPct <= -1.2)
+        .sort((a, b) => a.change24hPct - b.change24hPct || b.turnover24h - a.turnover24h)
+        .slice(0, 12);
+      const fallbackTopA = eligibleTickers
+        .filter(p => !candidatesARaw.some(c => c.symbol === p.symbol))
+        .slice(0, 6);
+
+      const candidatesBRaw = eligibleTickers
+        .filter(p => p.change24hPct >= Math.max(1.2, exitGainPct * 0.7))
+        .sort((a, b) => b.change24hPct - a.change24hPct || b.turnover24h - a.turnover24h)
+        .slice(0, 12);
+      const fallbackTopB = eligibleTickers
+        .filter(p => !candidatesBRaw.some(c => c.symbol === p.symbol))
+        .slice(0, 6);
+
+      const symbolsToEvaluate = new Map<string, BotExchangePairRow>();
+      for (const t of [...candidatesARaw, ...fallbackTopA, ...candidatesBRaw, ...fallbackTopB]) {
+        if (symbolsToEvaluate.size >= 26) break;
+        symbolsToEvaluate.set(t.symbol, t);
+      }
+
+      const evaluatedList = (
+        await Promise.all(
+          Array.from(symbolsToEvaluate.values()).map(async ticker => {
+            const rule = instrumentsMap.get(ticker.symbol);
+            if (!rule) return null;
+            return evaluateArbitrageCoin(ticker, rule, entryDropPct, exitGainPct);
+          })
+        )
+      ).filter((item): item is ArbitrageEvaluatedCoin => item !== null);
+
+      const opportunities = buildArbitrageOpportunities(evaluatedList, amountUsdt, activePairKey);
+
+      res.json({
+        ok: true,
+        source: 'bybit_spot',
+        scannedCount: market.pairs.length,
+        eligibleMin1Count: eligibleTickers.length,
+        opportunities,
+        updatedAt: new Date().toISOString()
+      });
+    } catch (err) {
+      res.status(503).json({
+        error: err instanceof Error ? err.message : 'Erreur scan opportunités arbitrage Bybit.'
+      });
+    }
+  });
+
+  app.post('/api/bot-exchange/arbitrage-tick', requireAuth, requireVerified, async (req: AuthedRequest, res: Response) => {
+    try {
+      const spotOnlyGuard = assertBotExchangeSpotOnly({
+        executionMode: req.body?.executionMode ?? 'SPOT_ONLY',
+        category: req.body?.category ?? 'spot',
+        forbidConversion: req.body?.forbidConversion ?? true,
+        orderTypeTag: req.body?.orderTypeTag ?? 'bybit_spot'
+      });
+      if (!spotOnlyGuard.ok) {
+        res.status(403).json({
+          ok: false,
+          blockedConversion: true,
+          enabled: false,
+          action: 'BLOCKED_CONVERSION',
+          mood: 'OFF',
+          error: spotOnlyGuard.error,
+          statusLabel: spotOnlyGuard.error
+        });
+        return;
+      }
+
+      const entryDropPct = -Math.min(25, Math.max(0.5, Math.abs(Number(req.body?.entryDropPct ?? -3))));
+      const exitGainPct = Math.min(30, Math.max(0.5, Math.abs(Number(req.body?.exitGainPct ?? 2))));
+      const stopLossPct = -2;
+      // Entrée stricte SPOT (>1% net après frais) & sortie boucle si spread net < 0.5%
+      const minRequiredNetSpreadPct = 1.01;
+      const minLoopContinueNetSpreadPct = 0.5;
+      const maxExchanges = 300;
+      let exchangeCount = Math.max(0, Math.round(Number(req.body?.exchangeCount || 0)));
+      const requestedUsdt = Number(req.body?.amountUsdt || 0);
+      const nowMs = Date.now();
+      const formatSlTime = (tsMs: number) =>
+        new Date(tsMs).toLocaleTimeString('fr-FR', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit'
+        });
+
+      const bal = await resolveBybitSpotBalanceForBotExchange();
+      if (!bal.connected || bal.usdtBalance < 1) {
+        res.status(400).json({
+          error: bal.error || 'Solde Bybit réel inférieur au minimum (1 USDT).',
+          usdtBalance: bal.usdtBalance,
+          capitalAr: bal.capitalAr
+        });
+        return;
+      }
+
+      // Règle Minimum 1$ : fonctionne avec 1$ même si solde = 1.04 USDT
+      const tradeAmountUsdt = Number(
+        Math.max(1.0, Math.min(bal.usdtBalance, requestedUsdt >= 1 ? requestedUsdt : 1.0)).toFixed(2)
+      );
+
+      const rawArb = (req.body?.arbitrageState || {}) as Partial<ArbitrageStatePayload>;
+      const prevArbState: ArbitrageStatePayload = {
+        phase:
+          rawArb.phase === 'HOLDING_A' || rawArb.phase === 'HOLDING_B'
+            ? rawArb.phase
+            : 'SCANNING',
+        loopCount: Math.max(0, Math.round(Number(rawArb.loopCount || 0))),
+        coinA: rawArb.coinA && rawArb.coinA.symbol ? rawArb.coinA : null,
+        coinB: rawArb.coinB && rawArb.coinB.symbol ? rawArb.coinB : null,
+        spreadNetPct: Number(rawArb.spreadNetPct || 0),
+        lastPairKey: rawArb.lastPairKey ? String(rawArb.lastPairKey) : null
+      };
+
+      if (exchangeCount >= maxExchanges) {
+        res.json({
+          ok: true,
+          usdtBalance: bal.usdtBalance,
+          capitalAr: bal.capitalAr,
+          enabled: false,
+          action: 'STOP_MAX',
+          mood: 'OFF',
+          statusLabel: `Limite ${maxExchanges}/${maxExchanges} échanges atteinte`,
+          signalStrength: 'FAIBLE',
+          exchangeCount,
+          sleepUntilMs: null,
+          arbitrageState: prevArbState,
+          focusedSymbol: prevArbState.coinB?.symbol || prevArbState.coinA?.symbol || 'BTC',
+          candles: []
+        });
+        return;
+      }
+
+      // Nettoyer exclusions expirées (> 30 min)
+      for (const [sym, exp] of arbitrageExcludedHighMinCoins.entries()) {
+        if (exp <= nowMs) arbitrageExcludedHighMinCoins.delete(sym);
+      }
+
+      // Scanner TOUTES les paires Bybit Spot USDT réelles en parallèle (jamais fallback faux prix)
+      const [market, instrumentsMap] = await Promise.all([
+        fetchAllBybitSpotPairsForExchange(),
+        fetchBybitSpotInstrumentsMin1Usdt()
+      ]);
+
+      if (market.source !== 'bybit_spot' || market.pairs.length === 0 || instrumentsMap.size === 0) {
+        res.json({
+          ok: true,
+          usdtBalance: bal.usdtBalance,
+          capitalAr: bal.capitalAr,
+          enabled: true,
+          action: 'SCAN',
+          mood: 'WATCHING',
+          statusLabel: 'Scanning arbitrage FAST... Min 1$ | Stop Loss -2% ACTIVE',
+          liveLog: 'Scanning arbitrage FAST... Min 1$ | Stop Loss -2% ACTIVE',
+          signalStrength: 'FAIBLE',
+          exchangeCount,
+          sleepUntilMs: null,
+          arbitrageState: prevArbState,
+          focusedSymbol: prevArbState.coinB?.symbol || prevArbState.coinA?.symbol || 'BTC',
+          candles: []
+        });
+        return;
+      }
+
+      // Pré-filtrer uniquement les paires réelles dont le minimum Bybit <= 1$
+      const eligibleTickers = market.pairs.filter(p => {
+        if (arbitrageExcludedHighMinCoins.has(p.symbol)) return false;
+        const rule = instrumentsMap.get(p.symbol);
+        return Boolean(rule && rule.minOrderAmt <= 1.0 && p.turnover24h >= 100_000 && p.price > 0);
+      });
+
+      const tickerMap = new Map(eligibleTickers.map(p => [p.symbol, p]));
+
+      // Sélectionner candidats A (-3% ou plus grosse baisse liquide) et B (+2% ou plus forte hausse liquide)
+      const candidatesARaw = eligibleTickers
+        .filter(p => p.change24hPct <= -1.2)
+        .sort((a, b) => a.change24hPct - b.change24hPct || b.turnover24h - a.turnover24h)
+        .slice(0, 14);
+      const fallbackTopA = eligibleTickers
+        .filter(p => !candidatesARaw.some(c => c.symbol === p.symbol))
+        .slice(0, 8);
+
+      const candidatesBRaw = eligibleTickers
+        .filter(p => p.change24hPct >= Math.max(1.2, exitGainPct * 0.7))
+        .sort((a, b) => b.change24hPct - a.change24hPct || b.turnover24h - a.turnover24h)
+        .slice(0, 14);
+      const fallbackTopB = eligibleTickers
+        .filter(p => !candidatesBRaw.some(c => c.symbol === p.symbol))
+        .slice(0, 8);
+
+      const activeSymbols = new Set<string>();
+      if (prevArbState.coinA?.symbol) activeSymbols.add(prevArbState.coinA.symbol);
+      if (prevArbState.coinB?.symbol) activeSymbols.add(prevArbState.coinB.symbol);
+
+      const symbolsToEvaluate = new Map<string, BotExchangePairRow>();
+      for (const s of activeSymbols) {
+        const t = market.pairs.find(p => p.symbol === s);
+        if (t) symbolsToEvaluate.set(s, t);
+      }
+      for (const t of [...candidatesARaw, ...fallbackTopA, ...candidatesBRaw, ...fallbackTopB]) {
+        if (symbolsToEvaluate.size >= 36) break;
+        symbolsToEvaluate.set(t.symbol, t);
+      }
+
+      const evaluatedList = (
+        await Promise.all(
+          Array.from(symbolsToEvaluate.values()).map(async ticker => {
+            const rule = instrumentsMap.get(ticker.symbol) || {
+              symbol: ticker.symbol,
+              bybitSymbol: ticker.bybitSymbol,
+              minOrderAmt: 1,
+              maxOrderAmt: 1_000_000,
+              minOrderQty: 0.0001,
+              baseDecimals: 4,
+              quoteDecimals: 2
+            };
+            return evaluateArbitrageCoin(ticker, rule, entryDropPct, exitGainPct);
+          })
+        )
+      ).filter((item): item is ArbitrageEvaluatedCoin => item !== null);
+
+      const evalMap = new Map(evaluatedList.map(e => [e.symbol, e]));
+
+      const validAs = evaluatedList
+        .filter(c => c.isValidA)
+        .sort((a, b) => b.scoreA - a.scoreA);
+
+      const validBs = evaluatedList
+        .filter(c => c.isValidB)
+        .sort((a, b) => b.scoreB - a.scoreB);
+
+      const pickBestABPair = (excludeA?: string, excludeB?: string) => {
+        for (const a of validAs) {
+          if (excludeA && a.symbol === excludeA) continue;
+          for (const b of validBs) {
+            if (b.symbol === a.symbol) continue; // B !== A obligatoire
+            if (excludeB && b.symbol === excludeB) continue;
+            const usesDirectPair = Boolean(
+              bybitSpotDirectCrossPairsCache?.map.has(`${a.symbol}/${b.symbol}`)
+            );
+            const netSpread = computeArbitrageNetSpreadPct(a, b, usesDirectPair);
+            if (netSpread >= minRequiredNetSpreadPct) {
+              return { coinA: a, coinB: b, netSpread, usesDirectPair };
+            }
+          }
+        }
+        return null;
+      };
+
+      const tryBuySpot1Usdt = async (coin: ArbitrageEvaluatedCoin) => {
+        const orderGuard = assertBotExchangeSpotOnly({
+          executionMode: 'SPOT_ONLY',
+          category: 'spot',
+          forbidConversion: true,
+          orderTypeTag: 'bybit_spot_buy'
+        });
+        if (!orderGuard.ok) {
+          return {
+            ok: false as const,
+            insufficientLiquidity: false,
+            minLimitExceeded: false,
+            orderId: undefined as string | undefined,
+            reason: orderGuard.error
+          };
+        }
+        const resOrder = await executeSingleSponsorSpotOrder(
+          'bybit',
+          'BUY',
+          coin.symbol,
+          tradeAmountUsdt,
+          {
+            baseDecimals: coin.rule.baseDecimals,
+            quoteDecimals: coin.rule.quoteDecimals
+          }
+        );
+        if (resOrder.minLimitExceeded) {
+          arbitrageExcludedHighMinCoins.set(coin.symbol, nowMs + 30 * 60_000);
+        }
+        return resOrder;
+      };
+
+      const trySellSpotAll = async (symbol: string, qty: number) => {
+        const orderGuard = assertBotExchangeSpotOnly({
+          executionMode: 'SPOT_ONLY',
+          category: 'spot',
+          forbidConversion: true,
+          orderTypeTag: 'bybit_spot_sell'
+        });
+        if (!orderGuard.ok) {
+          return {
+            ok: false as const,
+            insufficientLiquidity: false,
+            minLimitExceeded: false,
+            orderId: undefined as string | undefined,
+            reason: orderGuard.error
+          };
+        }
+        const rule = instrumentsMap.get(symbol);
+        const resOrder = await executeSingleSponsorSpotOrder('bybit', 'SELL', symbol, qty, {
+          baseDecimals: rule?.baseDecimals ?? 4,
+          quoteDecimals: rule?.quoteDecimals ?? 2,
+          clampSellToAvailable: true
+        });
+        if (resOrder.minLimitExceeded) {
+          arbitrageExcludedHighMinCoins.set(symbol, nowMs + 30 * 60_000);
+        }
+        return resOrder;
+      };
+
+      const waitSpotSettle = (ms = 80) => new Promise(resolve => setTimeout(resolve, ms));
+
+      // Exécution stricte SPOT MARKET UNIQUEMENT (jamais Convert / Swap) :
+      // 1) Vérifie spread Spot <= 0.30% et profit net après frais Spot (0.10%) > 1%
+      // 2) Tente vente directe Spot A/B si paire existe et liquide (frais 0.10% x 1)
+      // 3) Sinon vente Spot A/USDT + achat Spot B/USDT (frais 0.10% x 2 = 0.20%)
+      const trySpotTransitionAToB = async (
+        coinA: ArbitrageEvaluatedCoin,
+        qtyA: number,
+        coinB: ArbitrageEvaluatedCoin,
+        minSpreadThreshold = minRequiredNetSpreadPct
+      ): Promise<{
+        ok: boolean;
+        soldA: boolean;
+        usedDirectPair: boolean;
+        qtyB: number;
+        netSpread: number;
+        orderId?: string;
+      }> => {
+        if (
+          coinA.orderbook.spreadPct > 0.3 ||
+          coinB.orderbook.spreadPct > 0.3 ||
+          coinA.orderbook.spreadPct + coinB.orderbook.spreadPct > 0.3
+        ) {
+          return { ok: false, soldA: false, usedDirectPair: false, qtyB: 0, netSpread: -9.99 };
+        }
+
+        const directCross = bybitSpotDirectCrossPairsCache?.map.get(`${coinA.symbol}/${coinB.symbol}`);
+        if (directCross && qtyA >= directCross.minOrderQty) {
+          const directBook = await fetchRealBybitOrderbook(coinA.symbol, coinB.symbol, coinB.livePrice);
+          if (directBook && directBook.isRealLiquid && directBook.spreadPct <= 0.3) {
+            const netSpreadDirect = computeArbitrageNetSpreadPct(coinA, coinB, true);
+            if (netSpreadDirect >= minSpreadThreshold) {
+              const directGuard = assertBotExchangeSpotOnly({
+                executionMode: 'SPOT_ONLY',
+                category: 'spot',
+                forbidConversion: true,
+                orderTypeTag: 'bybit_spot_direct_sell'
+              });
+              if (directGuard.ok) {
+                const directSell = await executeSingleSponsorSpotOrder('bybit', 'SELL', coinA.symbol, qtyA, {
+                  quoteSym: coinB.symbol,
+                  baseDecimals: directCross.baseDecimals,
+                  quoteDecimals: directCross.quoteDecimals,
+                  clampSellToAvailable: true
+                });
+                if (directSell.ok) {
+                  const qtyB = Number((qtyA * directBook.bestBid * 0.999).toFixed(coinB.rule.baseDecimals));
+                  return {
+                    ok: true,
+                    soldA: true,
+                    usedDirectPair: true,
+                    qtyB,
+                    netSpread: netSpreadDirect,
+                    orderId: directSell.orderId
+                  };
+                }
+              }
+            }
+          }
+        }
+
+        const netSpreadTwoLeg = computeArbitrageNetSpreadPct(coinA, coinB, false);
+        if (netSpreadTwoLeg < minSpreadThreshold) {
+          return { ok: false, soldA: false, usedDirectPair: false, qtyB: 0, netSpread: netSpreadTwoLeg };
+        }
+
+        const sellA = await trySellSpotAll(coinA.symbol, qtyA);
+        if (!sellA.ok) {
+          return { ok: false, soldA: false, usedDirectPair: false, qtyB: 0, netSpread: netSpreadTwoLeg };
+        }
+
+        await waitSpotSettle(90);
+        const buyB = await tryBuySpot1Usdt(coinB);
+        if (!buyB.ok) {
+          return {
+            ok: false,
+            soldA: true,
+            usedDirectPair: false,
+            qtyB: 0,
+            netSpread: netSpreadTwoLeg,
+            orderId: sellA.orderId
+          };
+        }
+
+        const qtyB = Number((tradeAmountUsdt / coinB.livePrice).toFixed(coinB.rule.baseDecimals));
+        return {
+          ok: true,
+          soldA: true,
+          usedDirectPair: false,
+          qtyB,
+          netSpread: netSpreadTwoLeg,
+          orderId: buyB.orderId || sellA.orderId
+        };
+      };
+
+      const liveOpportunities = buildArbitrageOpportunities(
+        evaluatedList,
+        tradeAmountUsdt,
+        prevArbState.lastPairKey
+      );
+
+      const sendArbJson = (
+        payload: Record<string, unknown> & {
+          arbitrageState?: ArbitrageStatePayload;
+        }
+      ) => {
+        const nextState = payload.arbitrageState || prevArbState;
+        const activeKey =
+          payload.arbitrageState && 'lastPairKey' in payload.arbitrageState
+            ? payload.arbitrageState.lastPairKey
+            : prevArbState.lastPairKey;
+        const syncedOpps =
+          activeKey === prevArbState.lastPairKey
+            ? liveOpportunities
+            : buildArbitrageOpportunities(evaluatedList, tradeAmountUsdt, activeKey);
+
+        let openPositionTelemetry: {
+          symbol: string;
+          sideLabel: string;
+          entryPrice: number;
+          currentPrice: number;
+          stopLossPrice: number;
+          pnlPct: number;
+          distanceToSlPct: number;
+        } | null = null;
+
+        if (nextState.phase === 'HOLDING_B' && nextState.coinB) {
+          const ev = evalMap.get(nextState.coinB.symbol);
+          const curP =
+            ev?.orderbook.bestBid ||
+            ev?.livePrice ||
+            tickerMap.get(nextState.coinB.symbol)?.price ||
+            nextState.coinB.entryPrice;
+          const pnl = Number((((curP - nextState.coinB.entryPrice) / nextState.coinB.entryPrice) * 100).toFixed(2));
+          openPositionTelemetry = {
+            symbol: nextState.coinB.symbol,
+            sideLabel: 'B (+2%)',
+            entryPrice: nextState.coinB.entryPrice,
+            currentPrice: curP,
+            stopLossPrice: Number((nextState.coinB.entryPrice * 0.98).toPrecision(8)),
+            pnlPct: pnl,
+            distanceToSlPct: Number(Math.max(0, pnl - stopLossPct).toFixed(2))
+          };
+        } else if (nextState.phase === 'HOLDING_A' && nextState.coinA) {
+          const ev = evalMap.get(nextState.coinA.symbol);
+          const curP =
+            ev?.orderbook.bestBid ||
+            ev?.livePrice ||
+            tickerMap.get(nextState.coinA.symbol)?.price ||
+            nextState.coinA.entryPrice;
+          const pnl = Number((((curP - nextState.coinA.entryPrice) / nextState.coinA.entryPrice) * 100).toFixed(2));
+          openPositionTelemetry = {
+            symbol: nextState.coinA.symbol,
+            sideLabel: 'A (-3%)',
+            entryPrice: nextState.coinA.entryPrice,
+            currentPrice: curP,
+            stopLossPrice: Number((nextState.coinA.entryPrice * 0.98).toPrecision(8)),
+            pnlPct: pnl,
+            distanceToSlPct: Number(Math.max(0, pnl - stopLossPct).toFixed(2))
+          };
+        }
+
+        return res.json({
+          ...payload,
+          openPositionTelemetry,
+          scannedCount: market.pairs.length,
+          eligibleMin1Count: eligibleTickers.length,
+          opportunities: syncedOpps
+        });
+      };
+
+      // =====================================================
+      // CAS 1 : POSITION ACTIVE SUR COIN B (POST SWAP A -> B)
+      // =====================================================
+      if (prevArbState.phase === 'HOLDING_B' && prevArbState.coinB) {
+        const activeB = prevArbState.coinB;
+        const evalB = evalMap.get(activeB.symbol);
+        const curPrice = evalB?.orderbook.bestBid || evalB?.livePrice || tickerMap.get(activeB.symbol)?.price || activeB.entryPrice;
+        const pnlPct = Number((((curPrice - activeB.entryPrice) / activeB.entryPrice) * 100).toFixed(2));
+        const pnlUsd = Number(((curPrice - activeB.entryPrice) * activeB.qty).toFixed(4));
+        const pnlAr = Math.round(pnlUsd * USD_TO_MGA);
+        const peakPnlPct = Math.max(Number(activeB.peakPnlPct ?? 0), pnlPct);
+
+        // 1A. Stop Loss -2% -> Exit en USDT immédiatement & scan immédiat paire suivante (PAS DE PAUSE)
+        if (pnlPct <= stopLossPct) {
+          await trySellSpotAll(activeB.symbol, activeB.qty);
+          exchangeCount += 1;
+          const lossAbsUsdt = Math.abs(pnlUsd).toFixed(4);
+          return sendArbJson({
+            ok: true,
+            usdtBalance: bal.usdtBalance,
+            capitalAr: bal.capitalAr,
+            enabled: true,
+            action: 'EXIT_USDT',
+            mood: 'WATCHING',
+            statusLabel: `STOP LOSS -2% HIT on ${activeB.symbol}, exiting fast to USDT...`,
+            liveLog: `Stop Loss -2% triggered on ${activeB.symbol}, exiting fast to USDT...`,
+            signalStrength: 'FAIBLE',
+            exchangeCount,
+            sleepUntilMs: null,
+            arbitrageState: {
+              phase: 'SCANNING',
+              loopCount: 0,
+              coinA: null,
+              coinB: null,
+              spreadNetPct: 0,
+              lastPairKey: null
+            },
+            focusedSymbol: activeB.symbol,
+            candles: evalB?.candles || [],
+            tradeLog: {
+              id: `arb-sl-${nowMs}`,
+              actionType: 'STOP_LOSS',
+              buyCoin: activeB.symbol,
+              exchangeCoin: 'USDT',
+              entryPrice: activeB.entryPrice,
+              exitPrice: curPrice,
+              amountUsdt: activeB.amountUsdt,
+              pnlUsd: -Math.abs(pnlUsd),
+              pnlAr: -Math.abs(pnlAr),
+              pnlPct,
+              note: `Trade closed by STOP LOSS -2% at ${formatSlTime(nowMs)} - Loss: -${lossAbsUsdt} USDT`,
+              timestamp: nowMs
+            }
+          });
+        }
+
+        // 1B. Coin B devient turbulente / reverse / chute de volume -> Auto-Switch rapide vers autre Coin B (+2% confirmé)
+        const bTurbulentOrWeak = !evalB || evalB.isTurbulent || evalB.shortMomentumPct < -0.2 || evalB.volumeRatio < 0.8;
+        if (bTurbulentOrWeak) {
+          const sellB = await trySellSpotAll(activeB.symbol, activeB.qty);
+          exchangeCount += 1;
+          if (sellB.ok) await waitSpotSettle(90);
+          const refA = validAs.find(a => a.symbol === prevArbState.coinA?.symbol) || validAs[0] || null;
+          const replacementB = validBs.find(b => b.symbol !== activeB.symbol && (!refA || b.symbol !== refA.symbol)) || null;
+
+          if (sellB.ok && replacementB && refA) {
+            const netSpread = computeArbitrageNetSpreadPct(refA, replacementB, false);
+            if (netSpread >= minLoopContinueNetSpreadPct) {
+              const buyNewB = await tryBuySpot1Usdt(replacementB);
+              if (buyNewB.ok) {
+                const newQty = Number((tradeAmountUsdt / replacementB.livePrice).toFixed(replacementB.rule.baseDecimals));
+                return sendArbJson({
+                  ok: true,
+                  usdtBalance: bal.usdtBalance,
+                  capitalAr: bal.capitalAr,
+                  enabled: true,
+                  action: 'SWITCH_B',
+                  mood: 'EXCHANGE',
+                  statusLabel: `Coin B turbulent, switching fast to new Coin B: ${replacementB.symbol} +2%...`,
+                  liveLog: `Coin B turbulent (${activeB.symbol}), switching fast to ${replacementB.symbol} +2%`,
+                  signalStrength: 'FORT',
+                  exchangeCount,
+                  sleepUntilMs: null,
+                  arbitrageState: {
+                    phase: 'HOLDING_B',
+                    loopCount: prevArbState.loopCount,
+                    coinA: prevArbState.coinA,
+                    coinB: {
+                      symbol: replacementB.symbol,
+                      entryPrice: replacementB.livePrice,
+                      qty: newQty,
+                      amountUsdt: tradeAmountUsdt,
+                      change24hPct: replacementB.change24hPct,
+                      spreadPct: replacementB.orderbook.spreadPct,
+                      turnover24h: replacementB.turnover24h,
+                      openedAt: nowMs,
+                      peakPnlPct: 0
+                    },
+                    spreadNetPct: netSpread,
+                    lastPairKey: `${refA.symbol}->${replacementB.symbol}`
+                  },
+                  focusedSymbol: replacementB.symbol,
+                  candles: replacementB.candles,
+                  tradeLog: {
+                    id: `arb-swb-${nowMs}`,
+                    actionType: 'EXCHANGE',
+                    buyCoin: activeB.symbol,
+                    exchangeCoin: replacementB.symbol,
+                    entryPrice: activeB.entryPrice,
+                    exitPrice: curPrice,
+                    amountUsdt: activeB.amountUsdt,
+                    pnlUsd,
+                    pnlAr,
+                    pnlPct,
+                    note: `Coin B turbulent -> Switch to ${replacementB.symbol} +2% (spread net +${netSpread}%)`,
+                    timestamp: nowMs
+                  }
+                });
+              }
+            }
+          }
+
+          return sendArbJson({
+            ok: true,
+            usdtBalance: bal.usdtBalance,
+            capitalAr: bal.capitalAr,
+            enabled: true,
+            action: 'EXIT_USDT',
+            mood: 'WAIT',
+            statusLabel: 'Bad signal, exiting to USDT, searching next pair...',
+            signalStrength: 'FAIBLE',
+            exchangeCount,
+            sleepUntilMs: null,
+            arbitrageState: {
+              phase: 'SCANNING',
+              loopCount: 0,
+              coinA: null,
+              coinB: null,
+              spreadNetPct: 0,
+              lastPairKey: null
+            },
+            focusedSymbol: activeB.symbol,
+            candles: evalB?.candles || [],
+            bybitOrderId: sellB.orderId || null,
+            tradeLog: {
+              id: `arb-exitb-${nowMs}`,
+              actionType: 'SELL',
+              buyCoin: activeB.symbol,
+              exchangeCoin: 'USDT',
+              entryPrice: activeB.entryPrice,
+              exitPrice: curPrice,
+              amountUsdt: activeB.amountUsdt,
+              pnlUsd,
+              pnlAr,
+              pnlPct,
+              note: 'Bad signal -> Exit B to USDT & scan next A->B pair',
+              timestamp: nowMs
+            }
+          });
+        }
+
+        // 1C. Coin B toujours stable et profitable -> Chase non-stop : boucle SPOT A -> B tant que spread net >= 0.5%
+        const nextPair = (() => {
+          for (const a of validAs) {
+            for (const b of validBs) {
+              if (b.symbol === a.symbol) continue;
+              const usesDirectPair = Boolean(
+                bybitSpotDirectCrossPairsCache?.map.has(`${a.symbol}/${b.symbol}`)
+              );
+              const netSpread = computeArbitrageNetSpreadPct(a, b, usesDirectPair);
+              if (netSpread >= minLoopContinueNetSpreadPct) {
+                return { coinA: a, coinB: b, netSpread, usesDirectPair };
+              }
+            }
+          }
+          return null;
+        })();
+
+        const shouldTakeProfitAndLoop =
+          (pnlPct >= 0.35 && Boolean(nextPair)) ||
+          (peakPnlPct >= 0.8 && pnlPct < peakPnlPct - 0.2);
+
+        if (shouldTakeProfitAndLoop && nextPair) {
+          const sellPrevB = await trySellSpotAll(activeB.symbol, activeB.qty);
+          exchangeCount += 1;
+          if (sellPrevB.ok) {
+            await waitSpotSettle(90);
+            // Exécuter nouvelle boucle SPOT Market A (-3%) -> B (+2%) en <1s
+            const buyA = await tryBuySpot1Usdt(nextPair.coinA);
+            if (buyA.ok) {
+              await waitSpotSettle(80);
+              const qtyA = Number((tradeAmountUsdt / nextPair.coinA.livePrice).toFixed(nextPair.coinA.rule.baseDecimals));
+              const transAB = await trySpotTransitionAToB(
+                nextPair.coinA,
+                qtyA,
+                nextPair.coinB,
+                minLoopContinueNetSpreadPct
+              );
+              if (transAB.ok) {
+                const nextLoop = prevArbState.loopCount + 1;
+                exchangeCount += 1;
+                return sendArbJson({
+                  ok: true,
+                  usdtBalance: bal.usdtBalance,
+                  capitalAr: bal.capitalAr,
+                  enabled: true,
+                  action: 'LOOP_AB',
+                  mood: 'EXCHANGE',
+                  statusLabel: `Trading FAST: Loop #${nextLoop} A->B - Chasing next exchange...`,
+                  liveLog: `Trading FAST: Loop #${nextLoop} (${nextPair.coinA.symbol} -> ${nextPair.coinB.symbol}) - Chasing next exchange...`,
+                  signalStrength: 'FORT',
+                  exchangeCount,
+                  sleepUntilMs: null,
+                  arbitrageState: {
+                    phase: 'HOLDING_B',
+                    loopCount: nextLoop,
+                    coinA: {
+                      symbol: nextPair.coinA.symbol,
+                      entryPrice: nextPair.coinA.livePrice,
+                      qty: qtyA,
+                      amountUsdt: tradeAmountUsdt,
+                      dropPct: nextPair.coinA.dropFromHighPct,
+                      spreadPct: nextPair.coinA.orderbook.spreadPct,
+                      turnover24h: nextPair.coinA.turnover24h,
+                      openedAt: nowMs
+                    },
+                    coinB: {
+                      symbol: nextPair.coinB.symbol,
+                      entryPrice: nextPair.coinB.livePrice,
+                      qty: transAB.qtyB,
+                      amountUsdt: tradeAmountUsdt,
+                      change24hPct: nextPair.coinB.change24hPct,
+                      spreadPct: nextPair.coinB.orderbook.spreadPct,
+                      turnover24h: nextPair.coinB.turnover24h,
+                      openedAt: nowMs,
+                      peakPnlPct: 0
+                    },
+                    spreadNetPct: transAB.netSpread,
+                    lastPairKey: `${nextPair.coinA.symbol}->${nextPair.coinB.symbol}`
+                  },
+                  focusedSymbol: nextPair.coinB.symbol,
+                  candles: nextPair.coinB.candles,
+                  bybitOrderId: transAB.orderId || buyA.orderId || null,
+                  tradeLog: {
+                    id: `arb-loop-${nowMs}`,
+                    actionType: 'EXCHANGE',
+                    buyCoin: nextPair.coinA.symbol,
+                    exchangeCoin: nextPair.coinB.symbol,
+                    entryPrice: activeB.entryPrice,
+                    exitPrice: curPrice,
+                    amountUsdt: tradeAmountUsdt,
+                    pnlUsd,
+                    pnlAr,
+                    pnlPct,
+                    note: `Trading FAST Loop #${nextLoop} (${nextPair.coinA.symbol} -3% -> ${transAB.usedDirectPair ? `Direct ${nextPair.coinA.symbol}/${nextPair.coinB.symbol}` : 'Spot USDT'} -> ${nextPair.coinB.symbol} +2%, net +${transAB.netSpread}%)`,
+                    timestamp: nowMs
+                  }
+                });
+              }
+            }
+          }
+
+          const securedMsg = `Profit secured: +${Math.max(0, pnlUsd).toFixed(4)} USDT, searching next pair...`;
+          return sendArbJson({
+            ok: true,
+            usdtBalance: bal.usdtBalance,
+            capitalAr: bal.capitalAr,
+            enabled: true,
+            action: 'EXIT_USDT',
+            mood: 'WATCHING',
+            statusLabel: securedMsg,
+            liveLog: securedMsg,
+            signalStrength: 'MOYEN',
+            exchangeCount,
+            sleepUntilMs: null,
+            arbitrageState: {
+              phase: 'SCANNING',
+              loopCount: prevArbState.loopCount,
+              coinA: null,
+              coinB: null,
+              spreadNetPct: 0,
+              lastPairKey: null
+            },
+            focusedSymbol: activeB.symbol,
+            candles: evalB.candles,
+            tradeLog: {
+              id: `arb-realize-${nowMs}`,
+              actionType: 'SELL',
+              buyCoin: activeB.symbol,
+              exchangeCoin: 'USDT',
+              entryPrice: activeB.entryPrice,
+              exitPrice: curPrice,
+              amountUsdt: activeB.amountUsdt,
+              pnlUsd,
+              pnlAr,
+              pnlPct,
+              note: securedMsg,
+              timestamp: nowMs
+            }
+          });
+        }
+
+        // Vérifier si spread < 0.5% après frais sans nouvelle paire rentable -> sécuriser profit en USDT et scanner
+        if (!nextPair && pnlPct >= 0.35) {
+          await trySellSpotAll(activeB.symbol, activeB.qty);
+          exchangeCount += 1;
+          const securedMsg = `Profit secured: +${Math.max(0, pnlUsd).toFixed(4)} USDT, searching next pair...`;
+          return sendArbJson({
+            ok: true,
+            usdtBalance: bal.usdtBalance,
+            capitalAr: bal.capitalAr,
+            enabled: true,
+            action: 'EXIT_USDT',
+            mood: 'WATCHING',
+            statusLabel: securedMsg,
+            liveLog: securedMsg,
+            signalStrength: 'MOYEN',
+            exchangeCount,
+            sleepUntilMs: null,
+            arbitrageState: {
+              phase: 'SCANNING',
+              loopCount: 0,
+              coinA: null,
+              coinB: null,
+              spreadNetPct: 0,
+              lastPairKey: null
+            },
+            focusedSymbol: activeB.symbol,
+            candles: evalB.candles,
+            tradeLog: {
+              id: `arb-tp-${nowMs}`,
+              actionType: 'SELL',
+              buyCoin: activeB.symbol,
+              exchangeCoin: 'USDT',
+              entryPrice: activeB.entryPrice,
+              exitPrice: curPrice,
+              amountUsdt: activeB.amountUsdt,
+              pnlUsd,
+              pnlAr,
+              pnlPct,
+              note: `Spread < 0.5% after Spot fees -> ${securedMsg}`,
+              timestamp: nowMs
+            }
+          });
+        }
+
+        return sendArbJson({
+          ok: true,
+          usdtBalance: bal.usdtBalance,
+          capitalAr: bal.capitalAr,
+          enabled: true,
+          action: 'HOLD_B',
+          mood: 'EXCHANGE',
+          statusLabel: `Trading FAST: Loop #${Math.max(1, prevArbState.loopCount)} A->B - Chasing next exchange...`,
+          signalStrength: 'FORT',
+          exchangeCount,
+          sleepUntilMs: null,
+          arbitrageState: {
+            ...prevArbState,
+            coinB: { ...activeB, peakPnlPct }
+          },
+          focusedSymbol: activeB.symbol,
+          candles: evalB.candles
+        });
+      }
+
+      // =====================================================
+      // CAS 2 : POSITION ACTIVE SUR COIN A (VÉRIF STOP LOSS -2%, TURBULENCE & SPOT A -> B)
+      // =====================================================
+      if (prevArbState.phase === 'HOLDING_A' && prevArbState.coinA) {
+        const activeA = prevArbState.coinA;
+        const evalA = evalMap.get(activeA.symbol);
+        const curPrice = evalA?.orderbook.bestBid || evalA?.livePrice || tickerMap.get(activeA.symbol)?.price || activeA.entryPrice;
+        const pnlPct = Number((((curPrice - activeA.entryPrice) / activeA.entryPrice) * 100).toFixed(2));
+        const pnlUsd = Number(((curPrice - activeA.entryPrice) * activeA.qty).toFixed(4));
+        const pnlAr = Math.round(pnlUsd * USD_TO_MGA);
+
+        // Stop Loss -2% hit sur Coin A -> Sortie immédiate en USDT & auto-scan immédiat (ZERO pause)
+        if (pnlPct <= stopLossPct) {
+          await trySellSpotAll(activeA.symbol, activeA.qty);
+          exchangeCount += 1;
+          const lossAbsUsdt = Math.abs(pnlUsd).toFixed(4);
+          return sendArbJson({
+            ok: true,
+            usdtBalance: bal.usdtBalance,
+            capitalAr: bal.capitalAr,
+            enabled: true,
+            action: 'EXIT_USDT',
+            mood: 'WATCHING',
+            statusLabel: `STOP LOSS -2% HIT on ${activeA.symbol}, exiting fast to USDT...`,
+            liveLog: `Stop Loss -2% triggered on ${activeA.symbol}, exiting fast to USDT...`,
+            signalStrength: 'FAIBLE',
+            exchangeCount,
+            sleepUntilMs: null,
+            arbitrageState: {
+              phase: 'SCANNING',
+              loopCount: 0,
+              coinA: null,
+              coinB: null,
+              spreadNetPct: 0,
+              lastPairKey: null
+            },
+            focusedSymbol: activeA.symbol,
+            candles: evalA?.candles || [],
+            tradeLog: {
+              id: `arb-sla-${nowMs}`,
+              actionType: 'STOP_LOSS',
+              buyCoin: activeA.symbol,
+              exchangeCoin: 'USDT',
+              entryPrice: activeA.entryPrice,
+              exitPrice: curPrice,
+              amountUsdt: activeA.amountUsdt,
+              pnlUsd: -Math.abs(pnlUsd),
+              pnlAr: -Math.abs(pnlAr),
+              pnlPct,
+              note: `Trade closed by STOP LOSS -2% at ${formatSlTime(nowMs)} - Loss: -${lossAbsUsdt} USDT`,
+              timestamp: nowMs
+            }
+          });
+        }
+
+        // Si Coin A devient turbulente -> abandon immédiat et switch auto vers nouveau Coin A (-3%)
+        if (!evalA || evalA.isTurbulent) {
+          const sellA = await trySellSpotAll(activeA.symbol, activeA.qty);
+          exchangeCount += 1;
+          if (sellA.ok) await waitSpotSettle(90);
+          const replacementPair = pickBestABPair(activeA.symbol);
+          if (sellA.ok && replacementPair) {
+            const buyNewA = await tryBuySpot1Usdt(replacementPair.coinA);
+            if (buyNewA.ok) {
+              const qtyNewA = Number((tradeAmountUsdt / replacementPair.coinA.livePrice).toFixed(replacementPair.coinA.rule.baseDecimals));
+              return sendArbJson({
+                ok: true,
+                usdtBalance: bal.usdtBalance,
+                capitalAr: bal.capitalAr,
+                enabled: true,
+                action: 'SWITCH_A',
+                mood: 'BUY',
+                statusLabel: `Coin A turbulent, switching to new Coin A: ${replacementPair.coinA.symbol} -3%...`,
+                liveLog: `Coin A turbulent, switching to new Coin A: ${replacementPair.coinA.symbol} -3%...`,
+                signalStrength: 'FORT',
+                exchangeCount,
+                sleepUntilMs: null,
+                arbitrageState: {
+                  phase: 'HOLDING_A',
+                  loopCount: prevArbState.loopCount,
+                  coinA: {
+                    symbol: replacementPair.coinA.symbol,
+                    entryPrice: replacementPair.coinA.livePrice,
+                    qty: qtyNewA,
+                    amountUsdt: tradeAmountUsdt,
+                    dropPct: replacementPair.coinA.dropFromHighPct,
+                    spreadPct: replacementPair.coinA.orderbook.spreadPct,
+                    turnover24h: replacementPair.coinA.turnover24h,
+                    openedAt: nowMs
+                  },
+                  coinB: null,
+                  spreadNetPct: replacementPair.netSpread,
+                  lastPairKey: `${replacementPair.coinA.symbol}->${replacementPair.coinB.symbol}`
+                },
+                focusedSymbol: replacementPair.coinA.symbol,
+                candles: replacementPair.coinA.candles,
+                tradeLog: {
+                  id: `arb-swa-${nowMs}`,
+                  actionType: 'EARLY_EXIT',
+                  buyCoin: activeA.symbol,
+                  exchangeCoin: replacementPair.coinA.symbol,
+                  entryPrice: activeA.entryPrice,
+                  exitPrice: curPrice,
+                  amountUsdt: activeA.amountUsdt,
+                  pnlUsd,
+                  pnlAr,
+                  pnlPct,
+                  note: `Coin A turbulent -> Switch to new Coin A: ${replacementPair.coinA.symbol} -3%`,
+                  timestamp: nowMs
+                }
+              });
+            }
+          }
+
+          return sendArbJson({
+            ok: true,
+            usdtBalance: bal.usdtBalance,
+            capitalAr: bal.capitalAr,
+            enabled: true,
+            action: 'EXIT_USDT',
+            mood: 'WATCHING',
+            statusLabel: 'Bad signal, exiting to USDT, searching next pair...',
+            liveLog: `Coin A turbulent (${activeA.symbol}), exiting fast to USDT, searching next pair...`,
+            signalStrength: 'FAIBLE',
+            exchangeCount,
+            sleepUntilMs: null,
+            arbitrageState: {
+              phase: 'SCANNING',
+              loopCount: 0,
+              coinA: null,
+              coinB: null,
+              spreadNetPct: 0,
+              lastPairKey: null
+            },
+            focusedSymbol: activeA.symbol,
+            candles: evalA?.candles || []
+          });
+        }
+
+        // Coin A valide -> Ordre SPOT Market vers meilleur Coin B (+2% != A, direct A/B si liquide sinon A/USDT -> B/USDT)
+        const targetB =
+          validBs.find(b => {
+            if (b.symbol === activeA.symbol) return false;
+            const usesDirect = Boolean(
+              bybitSpotDirectCrossPairsCache?.map.has(`${evalA.symbol}/${b.symbol}`)
+            );
+            return computeArbitrageNetSpreadPct(evalA, b, usesDirect) >= minRequiredNetSpreadPct;
+          }) || null;
+        if (targetB) {
+          const transAB = await trySpotTransitionAToB(evalA, activeA.qty, targetB);
+          if (transAB.ok) {
+            const nextLoop = prevArbState.loopCount + 1;
+            exchangeCount += 1;
+            return sendArbJson({
+              ok: true,
+              usdtBalance: bal.usdtBalance,
+              capitalAr: bal.capitalAr,
+              enabled: true,
+              action: 'SWAP_AB',
+              mood: 'EXCHANGE',
+              statusLabel: `Spot Loop #${nextLoop}: ${activeA.symbol} -> ${targetB.symbol} (${transAB.usedDirectPair ? 'Direct A/B 0.10%' : 'Spot USDT 0.10%×2'})`,
+              signalStrength: 'FORT',
+              exchangeCount,
+              sleepUntilMs: null,
+              arbitrageState: {
+                phase: 'HOLDING_B',
+                loopCount: nextLoop,
+                coinA: activeA,
+                coinB: {
+                  symbol: targetB.symbol,
+                  entryPrice: targetB.livePrice,
+                  qty: transAB.qtyB,
+                  amountUsdt: tradeAmountUsdt,
+                  change24hPct: targetB.change24hPct,
+                  spreadPct: targetB.orderbook.spreadPct,
+                  turnover24h: targetB.turnover24h,
+                  openedAt: nowMs,
+                  peakPnlPct: 0
+                },
+                spreadNetPct: transAB.netSpread,
+                lastPairKey: `${activeA.symbol}->${targetB.symbol}`
+              },
+              focusedSymbol: targetB.symbol,
+              candles: targetB.candles,
+              bybitOrderId: transAB.orderId || null,
+              tradeLog: {
+                id: `arb-ab-${nowMs}`,
+                actionType: 'EXCHANGE',
+                buyCoin: activeA.symbol,
+                exchangeCoin: targetB.symbol,
+                entryPrice: activeA.entryPrice,
+                exitPrice: curPrice,
+                amountUsdt: activeA.amountUsdt,
+                pnlUsd,
+                pnlAr,
+                pnlPct,
+                note: `Spot Market ${activeA.symbol} -> ${transAB.usedDirectPair ? `Direct ${activeA.symbol}/${targetB.symbol}` : 'Spot USDT'} -> ${targetB.symbol} +2% (Loop #${nextLoop}, net +${transAB.netSpread}%)`,
+                timestamp: nowMs
+              }
+            });
+          }
+
+          if (transAB.soldA) {
+            // A vendu proprement en USDT mais B indisponible -> retour propre en USDT SCANNING
+            return sendArbJson({
+              ok: true,
+              usdtBalance: bal.usdtBalance,
+              capitalAr: bal.capitalAr,
+              enabled: true,
+              action: 'EXIT_USDT',
+              mood: 'WATCHING',
+              statusLabel: 'Scanning Spot arbitrage... Min 1$',
+              signalStrength: 'MOYEN',
+              exchangeCount,
+              sleepUntilMs: null,
+              arbitrageState: {
+                phase: 'SCANNING',
+                loopCount: prevArbState.loopCount,
+                coinA: null,
+                coinB: null,
+                spreadNetPct: 0,
+                lastPairKey: null
+              },
+              focusedSymbol: activeA.symbol,
+              candles: evalA.candles
+            });
+          }
+        }
+      }
+
+      // =====================================================
+      // CAS 3 : SCANNING EN USDT -> TROUVE A (-3%) & B (+2%) RÉELS ET EXÉCUTE SPOT A -> B
+      // =====================================================
+      for (const candidateA of validAs) {
+        if (arbitrageExcludedHighMinCoins.has(candidateA.symbol)) continue;
+        if (candidateA.orderbook.spreadPct > 0.3) continue;
+        const eligibleBsForA = validBs.filter(b => {
+          if (b.symbol === candidateA.symbol || arbitrageExcludedHighMinCoins.has(b.symbol)) return false;
+          if (b.orderbook.spreadPct > 0.3) return false;
+          const usesDirect = Boolean(
+            bybitSpotDirectCrossPairsCache?.map.has(`${candidateA.symbol}/${b.symbol}`)
+          );
+          return computeArbitrageNetSpreadPct(candidateA, b, usesDirect) >= minRequiredNetSpreadPct;
+        });
+        if (eligibleBsForA.length === 0) continue;
+
+        const buyA = await tryBuySpot1Usdt(candidateA);
+        if (!buyA.ok) {
+          // Si minimum > 1$ ou échec sur cette paire, ignorer silencieusement et tester la paire suivante
+          continue;
+        }
+
+        await waitSpotSettle(80);
+        const qtyA = Number((tradeAmountUsdt / candidateA.livePrice).toFixed(candidateA.rule.baseDecimals));
+
+        let soldACleanly = false;
+        for (const matchingB of eligibleBsForA) {
+          const transAB = await trySpotTransitionAToB(candidateA, qtyA, matchingB);
+          if (transAB.soldA) soldACleanly = true;
+          if (!transAB.ok) {
+            if (transAB.soldA) break; // A est déjà repassé en USDT
+            continue;
+          }
+          const nextLoop = prevArbState.loopCount + 1;
+          exchangeCount += 1;
+          const foundMsg = `Found: Buy ${candidateA.symbol} -3% (real price) -> Spot to ${matchingB.symbol} +2% (real price)`;
+          return sendArbJson({
+            ok: true,
+            usdtBalance: bal.usdtBalance,
+            capitalAr: bal.capitalAr,
+            enabled: true,
+            action: 'FOUND_AND_SWAP_AB',
+            mood: 'EXCHANGE',
+            statusLabel: foundMsg,
+            liveLog: `${foundMsg} · Trading FAST Loop #${nextLoop}`,
+            signalStrength: 'FORT',
+            exchangeCount,
+            sleepUntilMs: null,
+            arbitrageState: {
+              phase: 'HOLDING_B',
+              loopCount: nextLoop,
+              coinA: {
+                symbol: candidateA.symbol,
+                entryPrice: candidateA.livePrice,
+                qty: qtyA,
+                amountUsdt: tradeAmountUsdt,
+                dropPct: candidateA.dropFromHighPct,
+                spreadPct: candidateA.orderbook.spreadPct,
+                turnover24h: candidateA.turnover24h,
+                openedAt: nowMs
+              },
+              coinB: {
+                symbol: matchingB.symbol,
+                entryPrice: matchingB.livePrice,
+                qty: transAB.qtyB,
+                amountUsdt: tradeAmountUsdt,
+                change24hPct: matchingB.change24hPct,
+                spreadPct: matchingB.orderbook.spreadPct,
+                turnover24h: matchingB.turnover24h,
+                openedAt: nowMs,
+                peakPnlPct: 0
+              },
+              spreadNetPct: transAB.netSpread,
+              lastPairKey: `${candidateA.symbol}->${matchingB.symbol}`
+            },
+            focusedSymbol: matchingB.symbol,
+            candles: matchingB.candles,
+            bybitOrderId: transAB.orderId || buyA.orderId || null,
+            tradeLog: {
+              id: `arb-found-${nowMs}`,
+              actionType: 'EXCHANGE',
+              buyCoin: candidateA.symbol,
+              exchangeCoin: matchingB.symbol,
+              entryPrice: candidateA.livePrice,
+              exitPrice: matchingB.livePrice,
+              amountUsdt: tradeAmountUsdt,
+              pnlUsd: 0,
+              pnlAr: 0,
+              pnlPct: transAB.netSpread,
+              note: `Spot Market: Buy ${candidateA.symbol} (${candidateA.dropFromHighPct}%) -> ${transAB.usedDirectPair ? `Direct ${candidateA.symbol}/${matchingB.symbol}` : 'Spot USDT'} -> ${matchingB.symbol} (+${matchingB.riseFromLowPct}%) · Loop #${nextLoop}`,
+              timestamp: nowMs
+            }
+          });
+        }
+
+        if (!soldACleanly) {
+          const primaryB = eligibleBsForA[0];
+          const netSpread = computeArbitrageNetSpreadPct(candidateA, primaryB, false);
+          const foundMsg = `Found: Buy ${candidateA.symbol} -3% (real price) -> Spot to ${primaryB.symbol} +2% (real price)`;
+          return sendArbJson({
+            ok: true,
+            usdtBalance: bal.usdtBalance,
+            capitalAr: bal.capitalAr,
+            enabled: true,
+            action: 'BUY_A',
+            mood: 'BUY',
+            statusLabel: foundMsg,
+            liveLog: foundMsg,
+            signalStrength: 'FORT',
+            exchangeCount,
+            sleepUntilMs: null,
+            arbitrageState: {
+              phase: 'HOLDING_A',
+              loopCount: prevArbState.loopCount,
+              coinA: {
+                symbol: candidateA.symbol,
+                entryPrice: candidateA.livePrice,
+                qty: qtyA,
+                amountUsdt: tradeAmountUsdt,
+                dropPct: candidateA.dropFromHighPct,
+                spreadPct: candidateA.orderbook.spreadPct,
+                turnover24h: candidateA.turnover24h,
+                openedAt: nowMs
+              },
+              coinB: null,
+              spreadNetPct: netSpread,
+              lastPairKey: `${candidateA.symbol}->${primaryB.symbol}`
+            },
+            focusedSymbol: candidateA.symbol,
+            candles: candidateA.candles,
+            bybitOrderId: buyA.orderId || null
+          });
+        }
+
+        // A vendu proprement en USDT mais tous les B candidats ont été ignorés -> reste proprement en USDT SCANNING
+        break;
+      }
+
+      // Si une coin A est turbulente détectée sans paire complète, informer et switcher
+      const turbulentCandidate = evaluatedList.find(c => c.isTurbulent && c.dropFromHighPct <= entryDropPct);
+      const bestCleanA = validAs[0];
+      const scanFocus = bestCleanA || validBs[0] || evaluatedList[0];
+
+      const scanStatusLabel =
+        turbulentCandidate && bestCleanA
+          ? `Coin A turbulent, switching to new Coin A: ${bestCleanA.symbol} -3%...`
+          : 'Scanning arbitrage FAST... Min 1$ | Stop Loss -2% ACTIVE';
+
+      return sendArbJson({
+        ok: true,
+        usdtBalance: bal.usdtBalance,
+        capitalAr: bal.capitalAr,
+        enabled: true,
+        action: 'SCAN',
+        mood: 'WATCHING',
+        statusLabel: scanStatusLabel,
+        liveLog: scanStatusLabel,
+        signalStrength: scanFocus?.isValidA || scanFocus?.isValidB ? 'FORT' : 'FAIBLE',
+        exchangeCount,
+        sleepUntilMs: null,
+        arbitrageState: {
+          phase: 'SCANNING',
+          loopCount: 0,
+          coinA: null,
+          coinB: null,
+          spreadNetPct: 0,
+          lastPairKey: null
+        },
+        focusedSymbol: scanFocus?.symbol || 'BTC',
+        candles: scanFocus?.candles || []
+      });
+    } catch (err) {
+      res.status(503).json({
+        error: err instanceof Error ? err.message : 'Erreur scan arbitrage Spot Bybit.'
       });
     }
   });
