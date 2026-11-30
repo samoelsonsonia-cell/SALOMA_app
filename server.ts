@@ -2207,10 +2207,16 @@ async function refreshMarketPrices(force = false): Promise<void> {
   return refreshMarketPromise;
 }
 
+const bybitSpotPriceFallbackMap = new Map<string, number>();
+
 function getSalomaPriceUsd(symbol: string): number {
   const clean = symbol.toUpperCase().trim();
   if (clean === 'AR') return 1 / USD_TO_MGA;
-  return marketCache.coins[clean]?.salomaPrice || (clean === 'USDT' ? 1 : 0);
+  const cached = marketCache.coins[clean]?.salomaPrice;
+  if (cached && cached > 0) return cached;
+  if (clean === 'USDT') return 1;
+  const spotFallback = bybitSpotPriceFallbackMap.get(clean);
+  return spotFallback && spotFallback > 0 ? spotFallback : 0;
 }
 
 const APPWRITE_CONFIG_MISSING_MSG =
@@ -5386,7 +5392,11 @@ export function createSalomaApiApp() {
         return;
       }
 
-      const clientPrice = getSalomaPriceUsd(baseSym);
+      let clientPrice = getSalomaPriceUsd(baseSym);
+      if (!Number.isFinite(clientPrice) || clientPrice <= 0) {
+        await fetchAllBybitSpotPairsForExchange().catch(() => null);
+        clientPrice = getSalomaPriceUsd(baseSym);
+      }
       if (!Number.isFinite(clientPrice) || clientPrice <= 0) {
         res.status(503).json({
           liquidityUnavailable: true,
@@ -5603,6 +5613,9 @@ export function createSalomaApiApp() {
       const baseSym = rawPair.toUpperCase().replace(/\/USDT$/i, '').trim();
       const rawUnit = String(req.body?.unit || 'USDT').toUpperCase().trim();
       const rawAmt = Number(req.body?.amount ?? req.body?.amountUsdt);
+      if (getSalomaPriceUsd(baseSym) <= 0) {
+        await fetchAllBybitSpotPairsForExchange().catch(() => null);
+      }
       let amountUsdt = rawAmt;
       if (rawUnit && rawUnit !== 'USDT' && rawUnit !== 'USD') {
         const livePrice = getSalomaPriceUsd(baseSym);
@@ -6973,6 +6986,11 @@ export function createSalomaApiApp() {
           .sort((a, b) => b.turnover24h - a.turnover24h);
 
         if (mapped.length > 0) {
+          for (const item of mapped) {
+            if (item.symbol && item.price > 0) {
+              bybitSpotPriceFallbackMap.set(item.symbol, item.price);
+            }
+          }
           botExchangePairsCache = { ts: now, source: 'bybit_spot', pairs: mapped };
           return { source: 'bybit_spot', pairs: mapped };
         }
@@ -7244,6 +7262,198 @@ export function createSalomaApiApp() {
     } catch (err) {
       res.status(503).json({
         error: err instanceof Error ? err.message : 'Erreur chargement paires Bybit Spot.'
+      });
+    }
+  });
+
+  function resolveBybitReadOnlyCredentials(): { apiKey: string; secret: string } {
+    const roKey = stripWrappingQuotes(
+      process.env.BYBIT_READONLY_API_KEY || process.env.BYBIT_READ_ONLY_API_KEY
+    ).trim();
+    const roSecret = stripWrappingQuotes(
+      process.env.BYBIT_READONLY_API_SECRET || process.env.BYBIT_READ_ONLY_API_SECRET
+    ).trim();
+    if (roKey && roSecret) {
+      return { apiKey: roKey, secret: roSecret };
+    }
+    const creds = resolveSponsorCredentials('bybit');
+    return { apiKey: creds.apiKey, secret: creds.secret };
+  }
+
+  async function fetchBybitSpotWalletCoinsReadOnly(pairsList: BotExchangePairRow[]): Promise<{
+    hasKey: boolean;
+    connected: boolean;
+    accountType: 'SPOT' | 'UNIFIED';
+    usdtBalance: number;
+    coins: Array<{ coin: string; qty: number; usdtValue: number }>;
+    error: string | null;
+  }> {
+    const creds = resolveBybitReadOnlyCredentials();
+    if (!creds.apiKey || !creds.secret) {
+      return {
+        hasKey: false,
+        connected: false,
+        accountType: 'SPOT',
+        usdtBalance: 0,
+        coins: [],
+        error: null
+      };
+    }
+
+    const priceLookup = new Map<string, number>();
+    for (const p of pairsList) {
+      if (p.symbol && p.price > 0) priceLookup.set(p.symbol.toUpperCase(), p.price);
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
+    try {
+      const domains = ['https://api.bybit.com', 'https://api.bytick.com'];
+      let lastErr: string | null = null;
+
+      for (const baseUrl of domains) {
+        let serverTs = Date.now().toString();
+        try {
+          const tRes = await fetch(`${baseUrl}/v5/market/time`, {
+            headers: { Accept: 'application/json', 'User-Agent': 'SalomaTradingPlatform/1.0' },
+            signal: controller.signal
+          });
+          const tJson = (await tRes.json().catch(() => null)) as {
+            retCode?: number;
+            time?: number;
+            result?: { timeSecond?: string };
+          } | null;
+          if (tJson?.retCode === 0) {
+            if (typeof tJson.time === 'number' && tJson.time > 0) serverTs = String(tJson.time);
+            else if (tJson.result?.timeSecond) serverTs = String(Number(tJson.result.timeSecond) * 1000);
+          }
+        } catch {
+          // fallback local timestamp
+        }
+
+        const queryAccount = async (accountType: 'SPOT' | 'UNIFIED') => {
+          const ts = serverTs || String(Date.now());
+          const recvWindow = '10000';
+          const qs = `accountType=${accountType}`;
+          const prehash = `${ts}${creds.apiKey}${recvWindow}${qs}`;
+          const sign = crypto.createHmac('sha256', creds.secret).update(prehash).digest('hex');
+          const r = await fetch(`${baseUrl}/v5/account/wallet-balance?${qs}`, {
+            method: 'GET',
+            headers: {
+              'X-BAPI-API-KEY': creds.apiKey,
+              'X-BAPI-SIGN': sign,
+              'X-BAPI-TIMESTAMP': ts,
+              'X-BAPI-RECV-WINDOW': recvWindow,
+              Accept: 'application/json',
+              'User-Agent': 'SalomaTradingPlatform/1.0'
+            },
+            signal: controller.signal
+          });
+          const data = (await r.json().catch(() => null)) as {
+            retCode?: number;
+            retMsg?: string;
+            result?: {
+              list?: Array<{
+                coin?: Array<{
+                  coin?: string;
+                  walletBalance?: string;
+                  equity?: string;
+                  free?: string;
+                  usdValue?: string;
+                }>;
+              }>;
+            };
+          } | null;
+          return { ok: r.ok, data, accountType };
+        };
+
+        try {
+          let attempt = await queryAccount('SPOT');
+          const spotCoinCount = (attempt.data?.result?.list || []).reduce(
+            (n, acc) => n + (acc.coin || []).filter(c => (Number(c.walletBalance || c.equity || c.free || 0) || 0) > 0).length,
+            0
+          );
+          if (!attempt.ok || attempt.data?.retCode !== 0 || spotCoinCount === 0) {
+            const unifiedAttempt = await queryAccount('UNIFIED');
+            if (unifiedAttempt.ok && unifiedAttempt.data?.retCode === 0) {
+              attempt = unifiedAttempt;
+            }
+          }
+
+          if (attempt.ok && attempt.data?.retCode === 0) {
+            let usdtTotal = 0;
+            const coinRows: Array<{ coin: string; qty: number; usdtValue: number }> = [];
+            for (const acc of attempt.data.result?.list || []) {
+              for (const c of acc.coin || []) {
+                const sym = String(c.coin || '').toUpperCase().trim();
+                const qty = Number(c.walletBalance || c.equity || c.free || 0) || 0;
+                if (!sym || qty <= 0) continue;
+                const unitPrice = sym === 'USDT' ? 1 : priceLookup.get(sym) || getSalomaPriceUsd(sym) || 0;
+                const apiUsd = Number(c.usdValue || 0) || 0;
+                const usdtValue = Number((apiUsd > 0 ? apiUsd : qty * unitPrice).toFixed(4));
+                if (sym === 'USDT') {
+                  usdtTotal += qty;
+                }
+                coinRows.push({
+                  coin: sym,
+                  qty: Number(qty.toFixed(8)),
+                  usdtValue
+                });
+              }
+            }
+            coinRows.sort((a, b) => b.usdtValue - a.usdtValue);
+            return {
+              hasKey: true,
+              connected: true,
+              accountType: attempt.accountType,
+              usdtBalance: Number(usdtTotal.toFixed(4)),
+              coins: coinRows,
+              error: null
+            };
+          }
+          if (attempt.data?.retMsg) {
+            lastErr = `Bybit (${attempt.data.retCode ?? ''}): ${attempt.data.retMsg}`;
+          }
+        } catch (e) {
+          lastErr = e instanceof Error ? e.message : 'Erreur lecture Bybit Spot';
+        }
+      }
+
+      return {
+        hasKey: true,
+        connected: false,
+        accountType: 'SPOT',
+        usdtBalance: 0,
+        coins: [],
+        error: lastErr || 'Impossible de lire le solde Bybit Spot.'
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  app.get('/api/spot/bybit-wallet-and-pairs', requireAuth, requireVerified, async (req: AuthedRequest, res: Response) => {
+    try {
+      const requestedSym = String(req.query.symbol || '').toUpperCase().replace(/\/USDT$/i, '').trim();
+      const market = await fetchAllBybitSpotPairsForExchange();
+      const wallet = await fetchBybitSpotWalletCoinsReadOnly(market.pairs);
+      const selectedPair = requestedSym
+        ? market.pairs.find(p => p.symbol === requestedSym) || null
+        : null;
+
+      res.json({
+        ok: true,
+        source: market.source,
+        pairsCount: market.pairs.length,
+        pairs: market.pairs,
+        selectedPair,
+        wallet,
+        updatedAt: new Date().toISOString()
+      });
+    } catch (err) {
+      res.status(503).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Erreur chargement Bybit Spot.'
       });
     }
   });

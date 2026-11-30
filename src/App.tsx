@@ -533,13 +533,81 @@ export default function App() {
   const apiProvidersRef = useRef(apiProviders);
   apiProvidersRef.current = apiProviders;
 
+  type SpotBybitPairItem = {
+    symbol: string;
+    pair: string;
+    price: number;
+    change24hPct: number;
+    high24h: number;
+    low24h: number;
+    turnover24h: number;
+  };
+  const [bybitSpotPairs, setBybitSpotPairs] = useState<SpotBybitPairItem[]>([]);
+  const [bybitSpotWallet, setBybitSpotWallet] = useState<{
+    loading: boolean;
+    hasKey: boolean;
+    connected: boolean;
+    usdtBalance: number;
+    coins: Array<{ coin: string; qty: number; usdtValue: number }>;
+    error: string | null;
+  }>({
+    loading: false,
+    hasKey: false,
+    connected: false,
+    usdtBalance: 0,
+    coins: [],
+    error: null
+  });
+
   const [selectedCoinId, setSelectedCoinId] = useState<string>('btc');
   const [isCoinDropdownOpen, setIsCoinDropdownOpen] = useState<boolean>(false);
   const [coinSearchTerm, setCoinSearchTerm] = useState<string>('');
 
+  const allBybitSpotCoins = useMemo<Coin[]>(() => {
+    if (bybitSpotPairs.length === 0) return coins;
+    const bySym = new Map(coins.map(c => [c.symbol.toUpperCase(), c]));
+    return bybitSpotPairs.map(p => {
+      const sym = p.symbol.toUpperCase();
+      const existing = bySym.get(sym);
+      if (existing) {
+        return {
+          ...existing,
+          sponsorPrice: p.price > 0 ? p.price : existing.sponsorPrice,
+          price: p.price > 0 ? p.price : existing.price,
+          change24h: Number.isFinite(p.change24hPct) ? p.change24hPct : existing.change24h,
+          high24h: p.high24h > 0 ? p.high24h : existing.high24h,
+          low24h: p.low24h > 0 ? p.low24h : existing.low24h,
+          volume24hUsd: p.turnover24h > 0 ? p.turnover24h : existing.volume24hUsd
+        };
+      }
+      return {
+        id: sym.toLowerCase(),
+        symbol: sym,
+        name: `${sym}/USDT`,
+        sponsorPrice: p.price,
+        price: p.price,
+        change24h: p.change24hPct,
+        high24h: p.high24h || p.price,
+        low24h: p.low24h || p.price,
+        volume24hUsd: p.turnover24h || 0,
+        iconBg: 'bg-[#23154D] text-purple-200 border-purple-400/40',
+        iconColor: 'text-purple-300',
+        bestSource: 'bybit',
+        apiPrices: { binance: p.price, bybit: p.price, okx: p.price },
+        networks: []
+      };
+    });
+  }, [bybitSpotPairs, coins]);
+
   const selectedCoin = useMemo(() => {
-    return coins.find(c => c.id === selectedCoinId) || coins[0];
-  }, [coins, selectedCoinId]);
+    return (
+      coins.find(c => c.id === selectedCoinId) ||
+      allBybitSpotCoins.find(
+        c => c.id === selectedCoinId || c.symbol.toLowerCase() === selectedCoinId.toLowerCase()
+      ) ||
+      coins[0]
+    );
+  }, [coins, allBybitSpotCoins, selectedCoinId]);
 
   const filteredCoinsDropdown = useMemo(() => {
     if (!coinSearchTerm.trim()) return coins;
@@ -2134,10 +2202,84 @@ export default function App() {
     (paire: string, fallback: number) => {
       const baseSym = paire.split('/')[0]?.toUpperCase();
       const found = coins.find(c => c.symbol.toUpperCase() === baseSym);
-      return found ? found.price : fallback;
+      if (found) return found.price;
+      const foundSpot = bybitSpotPairs.find(p => p.symbol.toUpperCase() === baseSym);
+      return foundSpot ? foundSpot.price : fallback;
     },
-    [coins]
+    [coins, bybitSpotPairs]
   );
+
+  const isManualSpotView =
+    activeTab === 'trading' && tradeStrategyChoice === 'MANUEL' && tradingModeType === 'SPOT';
+
+  const spotFilteredPairsDropdown = useMemo(() => {
+    const sourceList = allBybitSpotCoins.length > 0 ? allBybitSpotCoins : coins;
+    const q = coinSearchTerm.trim().toLowerCase();
+    if (!q) return sourceList;
+    return sourceList.filter(
+      c =>
+        c.symbol.toLowerCase().includes(q) ||
+        c.name.toLowerCase().includes(q) ||
+        `${c.symbol.toLowerCase()}/usdt`.includes(q)
+    );
+  }, [allBybitSpotCoins, coins, coinSearchTerm]);
+
+  const refreshBybitSpotData = useCallback(
+    async (silent = false) => {
+      if (!sessionToken) return;
+      if (!silent) {
+        setBybitSpotWallet(prev => ({ ...prev, loading: true }));
+      }
+      try {
+        const res = await apiRequest<{
+          ok: boolean;
+          pairs?: SpotBybitPairItem[];
+          wallet?: {
+            hasKey: boolean;
+            connected: boolean;
+            usdtBalance: number;
+            coins: Array<{ coin: string; qty: number; usdtValue: number }>;
+            error: string | null;
+          };
+        }>(`/api/spot/bybit-wallet-and-pairs?symbol=${encodeURIComponent(selectedCoin.symbol)}`, {
+          token: sessionToken,
+          timeoutMs: 9000
+        });
+        if (Array.isArray(res?.pairs) && res.pairs.length > 0) {
+          setBybitSpotPairs(res.pairs);
+        }
+        if (res?.wallet) {
+          setBybitSpotWallet({
+            loading: false,
+            hasKey: Boolean(res.wallet.hasKey),
+            connected: Boolean(res.wallet.connected),
+            usdtBalance: Number(res.wallet.usdtBalance || 0),
+            coins: Array.isArray(res.wallet.coins) ? res.wallet.coins : [],
+            error: res.wallet.error || null
+          });
+        } else {
+          setBybitSpotWallet(prev => ({ ...prev, loading: false }));
+        }
+      } catch {
+        setBybitSpotWallet(prev => ({ ...prev, loading: false }));
+      }
+    },
+    [sessionToken, selectedCoin.symbol]
+  );
+
+  useEffect(() => {
+    if (!sessionToken) return;
+    if (isManualSpotView) {
+      void refreshBybitSpotData(false);
+      const timer = setInterval(() => {
+        void refreshBybitSpotData(true);
+      }, 10_000);
+      return () => clearInterval(timer);
+    }
+    if (bybitSpotPairs.length === 0) {
+      void refreshBybitSpotData(true);
+    }
+  }, [isManualSpotView, sessionToken, bybitSpotPairs.length, refreshBybitSpotData]);
 
   const spotNumericInput = useMemo(
     () => parseDecimalValue(spotAmountInput),
@@ -4390,7 +4532,8 @@ export default function App() {
     searchVal: string,
     setSearchVal: (v: string) => void,
     list: Coin[],
-    onSelect: (c: Coin) => void
+    onSelect: (c: Coin) => void,
+    spotPairsCount?: number
   ) => (
     <div className="relative">
       <button
@@ -4440,7 +4583,11 @@ export default function App() {
             <Search className="w-4 h-4 text-purple-400 absolute left-3 top-2.5" />
             <input
               type="text"
-              placeholder="Rechercher un coin (BTC, ETH, SOL, PEPE...)"
+              placeholder={
+                spotPairsCount
+                  ? `Rechercher parmi ${spotPairsCount} paires Bybit Spot (ASTER, HYPE, BTC...)`
+                  : 'Rechercher un coin (BTC, ETH, SOL, PEPE...)'
+              }
               value={searchVal}
               onChange={e => setSearchVal(e.target.value)}
               autoFocus
@@ -4467,7 +4614,13 @@ export default function App() {
                   </div>
                   <div>
                     <span className="font-bold text-xs block">
-                      {coin.symbol} <span className="opacity-75 font-normal">({coin.name})</span>
+                      {spotPairsCount ? (
+                        `${coin.symbol}/USDT`
+                      ) : (
+                        <>
+                          {coin.symbol} <span className="opacity-75 font-normal">({coin.name})</span>
+                        </>
+                      )}
                     </span>
                     <span className="text-[10px] opacity-80 font-mono">${formatCoinPrice(coin.price)}</span>
                   </div>
@@ -6152,8 +6305,9 @@ export default function App() {
                     setIsCoinDropdownOpen,
                     coinSearchTerm,
                     setCoinSearchTerm,
-                    filteredCoinsDropdown,
-                    c => setSelectedCoinId(c.id)
+                    isManualSpotView ? spotFilteredPairsDropdown : filteredCoinsDropdown,
+                    c => setSelectedCoinId(c.id),
+                    isManualSpotView ? allBybitSpotCoins.length : undefined
                   )}
 
                 {/* 2 CHOIX DE STRATÉGIE : MANUEL VS AUTO BOT */}
@@ -6369,6 +6523,54 @@ export default function App() {
 
                       {tradingModeType === 'SPOT' ? (
                         <div className="space-y-2.5">
+                          {/* Petit ajout Spot : Solde Bybit Spot + liste coins réels (API v5 wallet-balance SPOT, maj 10s) */}
+                          <div className="p-2.5 rounded-xl bg-[#150D2E] border border-[#8B5CF6]/50 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-black text-white font-mono">
+                                {!bybitSpotWallet.hasKey ? (
+                                  <span className="text-amber-300">Connecter Bybit</span>
+                                ) : (
+                                  <>
+                                    Solde Bybit Spot:{' '}
+                                    <span className="text-emerald-400">
+                                      {bybitSpotWallet.usdtBalance.toFixed(2)} USDT
+                                    </span>
+                                  </>
+                                )}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void refreshBybitSpotData(false)}
+                                disabled={bybitSpotWallet.loading}
+                                className="text-[10px] px-2 py-0.5 rounded bg-[#23154D] hover:bg-[#2f1d66] border border-purple-400/40 text-purple-100 font-bold flex items-center gap-1 shrink-0 disabled:opacity-50"
+                              >
+                                <RefreshCw className={`w-2.5 h-2.5 ${bybitSpotWallet.loading ? 'animate-spin' : ''}`} />
+                                <span>Actualiser</span>
+                              </button>
+                            </div>
+                            {bybitSpotWallet.hasKey && bybitSpotWallet.connected ? (
+                              <div className="max-h-24 overflow-y-auto space-y-0.5 pt-1 border-t border-purple-500/20 text-[10px] font-mono">
+                                {bybitSpotWallet.coins.length === 0 ? (
+                                  <span className="text-purple-300/70">Aucun coin Bybit Spot</span>
+                                ) : (
+                                  bybitSpotWallet.coins.map(c => (
+                                    <div key={c.coin} className="flex items-center justify-between text-purple-100">
+                                      <span className="font-bold text-white">{c.coin}</span>
+                                      <span>
+                                        {c.qty < 1 ? c.qty.toFixed(6) : c.qty.toFixed(4)} -{' '}
+                                        <strong className="text-emerald-300">{c.usdtValue.toFixed(2)} USDT</strong>
+                                      </span>
+                                    </div>
+                                  ))
+                                )}
+                              </div>
+                            ) : bybitSpotWallet.hasKey && !bybitSpotWallet.connected && bybitSpotWallet.error ? (
+                              <div className="text-[10px] font-mono text-rose-300 pt-0.5 border-t border-purple-500/20">
+                                {bybitSpotWallet.error}
+                              </div>
+                            ) : null}
+                          </div>
+
                           <div className="p-2.5 rounded-xl bg-[#150D2E] border border-emerald-500/40 flex justify-between items-center gap-2">
                             <div>
                               <span className="text-[10px] font-black text-emerald-300 block">
@@ -6638,6 +6840,55 @@ export default function App() {
                           </span>
                         </div>
                       )}
+
+                      {tradingModeType === 'SPOT' && (() => {
+                        const liveSpot = bybitSpotPairs.find(
+                          p => p.symbol.toUpperCase() === selectedCoin.symbol.toUpperCase()
+                        );
+                        const realPrice = liveSpot && liveSpot.price > 0 ? liveSpot.price : selectedCoin.price;
+                        const realPct24h = liveSpot ? liveSpot.change24hPct : selectedCoin.change24h;
+                        const isPos = realPct24h >= 0;
+                        const barHalfPct = Math.min(50, Math.max(3, Math.abs(realPct24h) * 2.5));
+                        const priceText =
+                          !Number.isFinite(realPrice) || realPrice <= 0
+                            ? '0.0000'
+                            : realPrice < 0.01
+                            ? realPrice.toFixed(8)
+                            : realPrice.toFixed(4);
+                        return (
+                          <div className="px-2.5 py-2 rounded-xl bg-[#150D2E] border border-purple-500/35 space-y-1 text-[10px] font-mono">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-purple-300">Prix Réel:</span>
+                              <span className="font-black text-white">{priceText} USDT</span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-purple-300">% Réel vs USDT:</span>
+                              <span className={`font-black ${isPos ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                {isPos ? '+' : ''}
+                                {realPct24h.toFixed(2)}%
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 pt-0.5">
+                              <span className="text-[9px] font-black text-rose-400">-</span>
+                              <div className="relative flex-1 h-2 rounded-full bg-[#0D0720] border border-purple-500/30 overflow-hidden">
+                                <div className="absolute left-1/2 top-0 bottom-0 w-px bg-purple-400/50 z-10" />
+                                {isPos ? (
+                                  <div
+                                    className="absolute top-0 bottom-0 left-1/2 bg-emerald-500 transition-all duration-300 rounded-r-full"
+                                    style={{ width: `${barHalfPct}%` }}
+                                  />
+                                ) : (
+                                  <div
+                                    className="absolute top-0 bottom-0 right-1/2 bg-rose-500 transition-all duration-300 rounded-l-full"
+                                    style={{ width: `${barHalfPct}%` }}
+                                  />
+                                )}
+                              </div>
+                              <span className="text-[9px] font-black text-emerald-400">+</span>
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                       {/* GAUCHE = BUY + AUTO | DROITE = SELL + AUTO */}
                       <div className="grid grid-cols-2 gap-2.5">
