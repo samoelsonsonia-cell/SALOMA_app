@@ -46,6 +46,20 @@ export interface ManualExchangeCoinSnapshot {
   signalReason: string;
 }
 
+export interface ManualLiveCoinTick {
+  symbol: string;
+  price: number;
+  change24hPct: number;
+  bestBid: number;
+  bestAsk: number;
+  spreadPct: number;
+  bidDepthUsdt: number;
+  askDepthUsdt: number;
+  buyPressurePct: number;
+  sellPressurePct: number;
+  pctAnkehitriny10s: number;
+}
+
 export type ManualExchangeCyclePhase = 'USDT' | 'HOLDING_A' | 'HOLDING_B';
 
 export interface ManualExchangeHolding {
@@ -70,7 +84,11 @@ export interface ManualExchangeHistoryEntry {
   coinB: string;
   priceA: number;
   priceB: number;
+  qty: number;
   amountUsdt: number;
+  usdtSpent?: number;
+  usdtReceived?: number;
+  resultLabel?: 'Nahazo USDT Nitombo' | 'Nahazo USDT Nihena' | 'Nahazo USDT Mitovy';
   pnlUsd: number;
   pnlAr: number;
   pnlPct: number;
@@ -81,6 +99,7 @@ interface PersistedManualExchangeState {
   coinA: string;
   coinB: string;
   investPct: number;
+  exactOneDollarMode: boolean;
   cyclePhase: ManualExchangeCyclePhase;
   holding: ManualExchangeHolding | null;
   capitalUsdt: number | null;
@@ -103,9 +122,10 @@ function formatDateTimeFr(ts: number): { dateStr: string; timeStr: string } {
 
 function loadPersistedManualExchange(storageKey: string): PersistedManualExchangeState {
   const fallback: PersistedManualExchangeState = {
-    coinA: 'DOGE',
+    coinA: 'MNT',
     coinB: 'PEPE',
     investPct: 100,
+    exactOneDollarMode: false,
     cyclePhase: 'USDT',
     holding: null,
     capitalUsdt: null,
@@ -123,9 +143,10 @@ function loadPersistedManualExchange(storageKey: string): PersistedManualExchang
     if (!raw) return fallback;
     const p = JSON.parse(raw) as Partial<PersistedManualExchangeState>;
     return {
-      coinA: typeof p.coinA === 'string' && p.coinA ? p.coinA.toUpperCase() : 'DOGE',
+      coinA: typeof p.coinA === 'string' && p.coinA ? p.coinA.toUpperCase() : 'MNT',
       coinB: typeof p.coinB === 'string' && p.coinB ? p.coinB.toUpperCase() : 'PEPE',
       investPct: Math.min(100, Math.max(10, Number(p.investPct) || 100)),
+      exactOneDollarMode: Boolean(p.exactOneDollarMode),
       cyclePhase: p.cyclePhase === 'HOLDING_A' || p.cyclePhase === 'HOLDING_B' ? p.cyclePhase : 'USDT',
       holding: p.holding && p.holding.symbol ? p.holding : null,
       capitalUsdt: typeof p.capitalUsdt === 'number' && Number.isFinite(p.capitalUsdt) ? p.capitalUsdt : null,
@@ -165,6 +186,7 @@ export function useManualTradeExchange(params: {
 
   const [investPct, setInvestPct] = useState<number>(initial.investPct);
   const [investPctInput, setInvestPctInput] = useState<string>(String(initial.investPct));
+  const [exactOneDollarMode, setExactOneDollarMode] = useState<boolean>(initial.exactOneDollarMode);
 
   const [bybitConnected, setBybitConnected] = useState(false);
   const [bybitUsdtBalance, setBybitUsdtBalance] = useState(0);
@@ -186,20 +208,25 @@ export function useManualTradeExchange(params: {
 
   const [coinASnapshot, setCoinASnapshot] = useState<ManualExchangeCoinSnapshot | null>(null);
   const [coinBSnapshot, setCoinBSnapshot] = useState<ManualExchangeCoinSnapshot | null>(null);
+  const [liveTickA, setLiveTickA] = useState<ManualLiveCoinTick | null>(null);
+  const [liveTickB, setLiveTickB] = useState<ManualLiveCoinTick | null>(null);
+
   const [marketLoading, setMarketLoading] = useState(false);
   const [submittingAction, setSubmittingAction] = useState<'BUY_A' | 'EXCHANGE_B' | 'AB_TO_USDT' | 'STOP_LOSS' | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const slGuardBusyRef = useRef(false);
+  const priceRingARef = useRef<Array<{ ts: number; price: number }>>([]);
+  const priceRingBRef = useRef<Array<{ ts: number; price: number }>>([]);
 
-  // Sync persisted state when userId changes
   useEffect(() => {
     const reloaded = loadPersistedManualExchange(storageKey);
     setCoinA(reloaded.coinA);
     setCoinB(reloaded.coinB);
     setInvestPct(reloaded.investPct);
     setInvestPctInput(String(reloaded.investPct));
+    setExactOneDollarMode(reloaded.exactOneDollarMode);
     setCyclePhase(reloaded.cyclePhase);
     setHolding(reloaded.holding);
     setCapitalUsdt(reloaded.capitalUsdt);
@@ -212,13 +239,13 @@ export function useManualTradeExchange(params: {
     setHistory(reloaded.history);
   }, [storageKey]);
 
-  // Save to localStorage
   useEffect(() => {
     try {
       const payload: PersistedManualExchangeState = {
         coinA,
         coinB,
         investPct,
+        exactOneDollarMode,
         cyclePhase,
         holding,
         capitalUsdt,
@@ -239,6 +266,7 @@ export function useManualTradeExchange(params: {
     coinA,
     coinB,
     investPct,
+    exactOneDollarMode,
     cyclePhase,
     holding,
     capitalUsdt,
@@ -250,6 +278,17 @@ export function useManualTradeExchange(params: {
     stopLossTriggeredAt,
     history
   ]);
+
+  // Reset rolling 10s price buffer when user changes Coin A or Coin B
+  useEffect(() => {
+    priceRingARef.current = [];
+    setLiveTickA(null);
+  }, [coinA]);
+
+  useEffect(() => {
+    priceRingBRef.current = [];
+    setLiveTickB(null);
+  }, [coinB]);
 
   const loadAllSpotPairs = useCallback(async () => {
     if (!sessionToken) return;
@@ -312,30 +351,86 @@ export function useManualTradeExchange(params: {
       if (res?.coinA) setCoinASnapshot(res.coinA);
       if (res?.coinB) setCoinBSnapshot(res.coinB);
     } catch {
-      // keep latest market snapshot silently
+      // keep latest snapshot
     } finally {
       setMarketLoading(false);
     }
   }, [sessionToken, shouldPoll, coinA, coinB, candleInterval, holding?.symbol]);
 
-  // Initial + periodic refresh when Manual Trade Échange is active or a cycle is open
+  // 1-second live tick polling for % Ankehitriny SALOMA vs USDT (10s window) + Green/Red Bid/Ask Pressure Bar
+  const loadLiveTick1s = useCallback(async () => {
+    if (!sessionToken || !shouldPoll) return;
+    try {
+      const qs = new URLSearchParams({ coinA, coinB });
+      const res = await apiRequest<{
+        ok: boolean;
+        coinA: Omit<ManualLiveCoinTick, 'pctAnkehitriny10s'>;
+        coinB: Omit<ManualLiveCoinTick, 'pctAnkehitriny10s'>;
+        ts: number;
+      }>(`/api/manual-exchange/live-tick?${qs.toString()}`, {
+        token: sessionToken,
+        timeoutMs: 4000
+      });
+      if (!res?.ok) return;
+
+      const now = Date.now();
+      const compute10sPct = (
+        ring: Array<{ ts: number; price: number }>,
+        currentPrice: number
+      ): number => {
+        if (!Number.isFinite(currentPrice) || currentPrice <= 0) return 0;
+        ring.push({ ts: now, price: currentPrice });
+        while (ring.length > 0 && now - ring[0].ts > 25_000) {
+          ring.shift();
+        }
+        // Prix 10s ago vs USDT (ou le plus ancien disponible si < 10s depuis sélection)
+        let refSample = ring[0];
+        for (let i = ring.length - 1; i >= 0; i--) {
+          if (now - ring[i].ts >= 9_500) {
+            refSample = ring[i];
+            break;
+          }
+        }
+        if (!refSample || refSample.price <= 0) return 0;
+        return Number((((currentPrice - refSample.price) / refSample.price) * 100).toFixed(4));
+      };
+
+      if (res.coinA && res.coinA.symbol === coinA) {
+        const pct10sA = compute10sPct(priceRingARef.current, res.coinA.price);
+        setLiveTickA({ ...res.coinA, pctAnkehitriny10s: pct10sA });
+      }
+      if (res.coinB && res.coinB.symbol === coinB) {
+        const pct10sB = compute10sPct(priceRingBRef.current, res.coinB.price);
+        setLiveTickB({ ...res.coinB, pctAnkehitriny10s: pct10sB });
+      }
+    } catch {
+      // keep previous 1s tick
+    }
+  }, [sessionToken, shouldPoll, coinA, coinB]);
+
   useEffect(() => {
     if (!shouldPoll || !sessionToken) return;
     void loadAllSpotPairs();
     void loadMarketData();
+    void loadLiveTick1s();
+
+    const tick1sTimer = setInterval(() => {
+      void loadLiveTick1s();
+    }, 1000);
     const marketTimer = setInterval(() => {
       void loadMarketData();
-    }, 2500);
+    }, 3000);
     const pairsTimer = setInterval(() => {
       void loadAllSpotPairs();
     }, 15000);
+
     return () => {
+      clearInterval(tick1sTimer);
       clearInterval(marketTimer);
       clearInterval(pairsTimer);
     };
-  }, [shouldPoll, sessionToken, loadAllSpotPairs, loadMarketData]);
+  }, [shouldPoll, sessionToken, loadAllSpotPairs, loadMarketData, loadLiveTick1s]);
 
-  // Capital = Capital + Profit, bounded by real Bybit USDT available balance
   const effectiveCapitalUsdt = useMemo(() => {
     if (bybitUsdtBalance <= 0) return 0;
     if (capitalUsdt === null || capitalUsdt <= 0) return bybitUsdtBalance;
@@ -343,11 +438,18 @@ export function useManualTradeExchange(params: {
   }, [bybitUsdtBalance, capitalUsdt]);
 
   const investUsdt = useMemo(() => {
+    if (exactOneDollarMode && effectiveCapitalUsdt >= MIN_SPOT_USDT) {
+      return 1.0;
+    }
     const raw = Number(((effectiveCapitalUsdt * investPct) / 100).toFixed(2));
+    if (effectiveCapitalUsdt >= MIN_SPOT_USDT && raw < MIN_SPOT_USDT) {
+      return raw;
+    }
     return raw;
-  }, [effectiveCapitalUsdt, investPct]);
+  }, [effectiveCapitalUsdt, investPct, exactOneDollarMode]);
 
   const updateInvestPct = useCallback((rawValue: string | number) => {
+    setExactOneDollarMode(false);
     if (typeof rawValue === 'number') {
       const clamped = Math.min(100, Math.max(10, Math.round(rawValue)));
       setInvestPct(clamped);
@@ -369,7 +471,18 @@ export function useManualTradeExchange(params: {
     setInvestPctInput(String(clamped));
   }, [investPctInput]);
 
-  // Live PnL of currently held coin (Coin A or Coin B) for Stop Loss -2% watch
+  const selectMinOneDollar = useCallback(() => {
+    setExactOneDollarMode(true);
+    if (effectiveCapitalUsdt >= 1.0) {
+      const pct = Math.min(100, Math.max(10, Math.round((1.0 / effectiveCapitalUsdt) * 100)));
+      setInvestPct(pct);
+      setInvestPctInput(String(pct));
+    } else {
+      setInvestPct(100);
+      setInvestPctInput('100');
+    }
+  }, [effectiveCapitalUsdt]);
+
   const liveHoldingMetrics = useMemo(() => {
     if (cyclePhase === 'USDT' || !holding) return null;
     const snap =
@@ -378,13 +491,26 @@ export function useManualTradeExchange(params: {
         : coinBSnapshot?.symbol === holding.symbol
         ? coinBSnapshot
         : null;
+    const liveT =
+      liveTickA?.symbol === holding.symbol
+        ? liveTickA
+        : liveTickB?.symbol === holding.symbol
+        ? liveTickB
+        : null;
     const tickerRow = pairs.find(p => p.symbol === holding.symbol);
-    const livePrice = snap?.orderbook?.bestBid || snap?.price || tickerRow?.price || holding.entryPriceB || holding.entryPriceA;
+    const livePrice =
+      liveT?.bestBid ||
+      snap?.orderbook?.bestBid ||
+      liveT?.price ||
+      snap?.price ||
+      tickerRow?.price ||
+      holding.entryPriceB ||
+      holding.entryPriceA;
     const entryPrice =
       cyclePhase === 'HOLDING_B' ? holding.entryPriceB || holding.entryPriceA : holding.entryPriceA;
     const legPnlPct = entryPrice > 0 ? Number((((livePrice - entryPrice) / entryPrice) * 100).toFixed(2)) : 0;
-    const estimatedValueUsdt = Number((holding.qty * livePrice * 0.999).toFixed(4));
-    const totalPnlUsd = Number((estimatedValueUsdt - holding.initialAmountUsdt).toFixed(4));
+    const estimatedValueUsdt = Number((holding.qty * livePrice * 0.999).toFixed(6));
+    const totalPnlUsd = Number((estimatedValueUsdt - holding.initialAmountUsdt).toFixed(6));
     const totalPnlPct =
       holding.initialAmountUsdt > 0
         ? Number(((totalPnlUsd / holding.initialAmountUsdt) * 100).toFixed(2))
@@ -398,16 +524,18 @@ export function useManualTradeExchange(params: {
       estimatedValueUsdt,
       totalPnlUsd,
       totalPnlPct,
-      stopLossPrice: Number((entryPrice * 0.98).toPrecision(8))
+      stopLossPrice: Number((entryPrice * 0.98).toFixed(6))
     };
-  }, [cyclePhase, holding, coinASnapshot, coinBSnapshot, pairs]);
+  }, [cyclePhase, holding, coinASnapshot, coinBSnapshot, liveTickA, liveTickB, pairs]);
 
-  // 1) BUY Coin A (Cycle Aller étape 1 : uniquement quand le solde est en USDT)
+  // 1) BUY Coin A (enregistre TOUJOURS dans Historique avec 8 décimales quantité & 6 décimales prix)
   const executeBuyCoinA = useCallback(async () => {
     if (!sessionToken || submittingAction) return;
     setActionError(null);
+    setStatusMessage(null);
+
     if (cyclePhase !== 'USDT') {
-      const msg = 'Terminez d’abord le Cycle Retour (AB to USDT) avant un nouvel achat.';
+      const msg = 'Terminez d’abord A to USDT avant de faire un nouvel achat.';
       setActionError(msg);
       onNotify?.(msg);
       return;
@@ -416,7 +544,9 @@ export function useManualTradeExchange(params: {
       setStopLossTriggeredAt(null);
     }
     if (!coinA) {
-      setActionError('Choisissez Coin A.');
+      const msg = 'Sélectionnez Coin A.';
+      setActionError(msg);
+      onNotify?.(msg);
       return;
     }
     if (coinA === coinB) {
@@ -425,14 +555,27 @@ export function useManualTradeExchange(params: {
       onNotify?.(msg);
       return;
     }
-    if (!bybitConnected || bybitUsdtBalance < MIN_SPOT_USDT) {
-      const msg = 'Solde Bybit réel insuffisant (minimum 1 USDT requis).';
+    if (!bybitConnected) {
+      const msg = 'Bybit API déconnecté : vérifiez la connexion Bybit dans Portefeuille / API.';
       setActionError(msg);
       onNotify?.(msg);
       return;
     }
-    if (investUsdt < MIN_SPOT_USDT) {
-      const msg = `Investissement (${investUsdt.toFixed(2)} USDT) inférieur au minimum 1$ Spot.`;
+    if (bybitUsdtBalance < MIN_SPOT_USDT) {
+      const msg = `Solde Bybit réel insuffisant (${bybitUsdtBalance.toFixed(4)} USDT < 1.00 USDT minimum).`;
+      setActionError(msg);
+      onNotify?.(msg);
+      return;
+    }
+
+    const orderAmountUsdt = exactOneDollarMode
+      ? 1.0
+      : investUsdt >= 0.99 && bybitUsdtBalance >= 1.0
+      ? Math.max(1.0, investUsdt)
+      : investUsdt;
+
+    if (orderAmountUsdt < MIN_SPOT_USDT) {
+      const msg = `Investissement (${orderAmountUsdt.toFixed(2)} USDT) inférieur au minimum 1$ MINI. Cliquez sur "1$ MINI" ou augmentez le %.`;
       setActionError(msg);
       onNotify?.(msg);
       return;
@@ -453,10 +596,10 @@ export function useManualTradeExchange(params: {
       }>('/api/manual-exchange/buy-a', {
         method: 'POST',
         token: sessionToken,
-        timeoutMs: 12000,
+        timeoutMs: 14000,
         body: {
           coinA,
-          amountUsdt: investUsdt,
+          amountUsdt: Number(orderAmountUsdt.toFixed(2)),
           executionMode: 'SPOT_ONLY',
           category: 'spot',
           forbidConversion: true,
@@ -465,7 +608,7 @@ export function useManualTradeExchange(params: {
       });
 
       if (!res?.ok) {
-        const msg = res?.error || `Échec BUY ${coinA}`;
+        const msg = res?.error || `Échec BUY ${coinA}/USDT sur Bybit Spot.`;
         setActionError(msg);
         onNotify?.(msg);
         return;
@@ -473,13 +616,18 @@ export function useManualTradeExchange(params: {
 
       const now = Date.now();
       const { dateStr, timeStr } = formatDateTimeFr(now);
+      const exactPriceA = Number((res.entryPrice || liveTickA?.bestAsk || coinASnapshot?.price || 0).toFixed(6));
+      const exactQty8 = Number(
+        (res.qty > 0 ? res.qty : exactPriceA > 0 ? res.amountUsdt / exactPriceA : 0).toFixed(8)
+      );
+
       setHolding({
         symbol: res.coinA,
         coinA: res.coinA,
         coinB,
-        entryPriceA: res.entryPrice,
+        entryPriceA: exactPriceA,
         entryPriceB: null,
-        qty: res.qty,
+        qty: exactQty8,
         initialAmountUsdt: res.amountUsdt,
         currentAmountUsdt: res.amountUsdt,
         openedAt: now
@@ -487,6 +635,7 @@ export function useManualTradeExchange(params: {
       setCyclePhase('HOLDING_A');
       setBybitUsdtBalance(res.usdtBalance);
       setBybitCapitalAr(res.capitalAr);
+
       setHistory(prev => [
         {
           id: `m-buy-${now}`,
@@ -496,17 +645,20 @@ export function useManualTradeExchange(params: {
           step: 'ALLER_BUY_A',
           coinA: res.coinA,
           coinB,
-          priceA: res.entryPrice,
-          priceB: coinBSnapshot?.price || 0,
+          priceA: exactPriceA,
+          priceB: Number((liveTickB?.price || coinBSnapshot?.price || 0).toFixed(6)),
+          qty: exactQty8,
           amountUsdt: res.amountUsdt,
+          usdtSpent: res.amountUsdt,
           pnlUsd: 0,
           pnlAr: 0,
           pnlPct: 0,
-          note: `Cycle Aller (1/2) · BUY ${res.coinA} Spot @ $${res.entryPrice}`
+          note: `BUY ${res.coinA} : ${exactQty8.toFixed(8)} ${res.coinA} @ $${exactPriceA.toFixed(6)} (${res.amountUsdt.toFixed(2)} USDT)`
         },
         ...prev
       ]);
-      const msg = `✓ BUY ${res.coinA} exécuté (${res.amountUsdt.toFixed(2)} USDT) — Cliquez sur ÉCHANGE to ${coinB}`;
+
+      const msg = `✓ BUY ${res.coinA} enregistré : ${exactQty8.toFixed(8)} ${res.coinA} @ $${exactPriceA.toFixed(6)} (${res.amountUsdt.toFixed(2)} USDT)`;
       setStatusMessage(msg);
       onNotify?.(msg);
       void loadMarketData();
@@ -526,17 +678,28 @@ export function useManualTradeExchange(params: {
     coinB,
     bybitConnected,
     bybitUsdtBalance,
+    exactOneDollarMode,
     investUsdt,
-    coinBSnapshot?.price,
+    liveTickA,
+    liveTickB,
+    coinASnapshot,
+    coinBSnapshot,
     loadMarketData,
     onNotify
   ]);
 
-  // 2) ÉCHANGE to Coin B (Cycle Aller étape 2 : Coin A -> Coin B sur Spot uniquement)
+  // 2) ÉCHANGE A to B (Spot uniquement)
   const executeExchangeToB = useCallback(async () => {
-    if (!sessionToken || submittingAction || cyclePhase !== 'HOLDING_A' || !holding) return;
+    if (!sessionToken || submittingAction) return;
     setActionError(null);
+    setStatusMessage(null);
 
+    if (cyclePhase !== 'HOLDING_A' || !holding) {
+      const msg = `Achetez d’abord ${coinA} (BUY ${coinA}) avant d’échanger vers ${coinB}.`;
+      setActionError(msg);
+      onNotify?.(msg);
+      return;
+    }
     if (!coinB || coinB === holding.coinA) {
       const msg = 'Coin B doit être différent de Coin A.';
       setActionError(msg);
@@ -577,7 +740,6 @@ export function useManualTradeExchange(params: {
 
       if (!res?.ok) {
         if (res?.soldAOnly) {
-          // A a déjà été vendu en USDT mais B a échoué -> remettre cycle en USDT
           setCyclePhase('USDT');
           setHolding(null);
           if (typeof res.usdtBalance === 'number') setBybitUsdtBalance(res.usdtBalance);
@@ -591,17 +753,22 @@ export function useManualTradeExchange(params: {
 
       const now = Date.now();
       const { dateStr, timeStr } = formatDateTimeFr(now);
+      const exactQtyB8 = Number((res.qtyB || 0).toFixed(8));
+      const exactPriceA6 = Number((res.sellPriceA || holding.entryPriceA).toFixed(6));
+      const exactPriceB6 = Number((res.entryPriceB || 0).toFixed(6));
+
       setHolding({
         ...holding,
         symbol: res.coinB,
         coinB: res.coinB,
-        entryPriceB: res.entryPriceB,
-        qty: res.qtyB,
+        entryPriceB: exactPriceB6,
+        qty: exactQtyB8,
         currentAmountUsdt: res.amountUsdt
       });
       setCyclePhase('HOLDING_B');
       setBybitUsdtBalance(res.usdtBalance);
       setBybitCapitalAr(res.capitalAr);
+
       setHistory(prev => [
         {
           id: `m-ex-${now}`,
@@ -611,17 +778,20 @@ export function useManualTradeExchange(params: {
           step: 'ALLER_A_TO_B',
           coinA: res.coinA,
           coinB: res.coinB,
-          priceA: res.sellPriceA || holding.entryPriceA,
-          priceB: res.entryPriceB,
+          priceA: exactPriceA6,
+          priceB: exactPriceB6,
+          qty: exactQtyB8,
           amountUsdt: res.amountUsdt,
+          usdtSpent: holding.initialAmountUsdt,
           pnlUsd: 0,
           pnlAr: 0,
           pnlPct: 0,
-          note: `Cycle Aller (2/2) · ${res.coinA} → ${res.coinB} (${res.usedDirectPair ? 'Spot Direct A/B' : 'Spot A/USDT→B/USDT'})`
+          note: `Échange ${res.coinA} → ${res.coinB} : ${exactQtyB8.toFixed(8)} ${res.coinB} (${res.usedDirectPair ? 'Spot Direct' : 'Spot A→USDT→B'})`
         },
         ...prev
       ]);
-      const msg = `✓ Échange ${res.coinA} → ${res.coinB} exécuté ! Utilisez AB to USDT pour le Cycle Retour.`;
+
+      const msg = `✓ Échange ${res.coinA} → ${res.coinB} enregistré (${exactQtyB8.toFixed(8)} ${res.coinB})`;
       setStatusMessage(msg);
       onNotify?.(msg);
       void loadMarketData();
@@ -632,18 +802,28 @@ export function useManualTradeExchange(params: {
     } finally {
       setSubmittingAction(null);
     }
-  }, [sessionToken, submittingAction, cyclePhase, holding, coinB, loadMarketData, onNotify]);
+  }, [sessionToken, submittingAction, cyclePhase, holding, coinA, coinB, loadMarketData, onNotify]);
 
-  // 3) AB to USDT (Cycle Retour obligatoire ou Stop Loss -2% automatique)
+  // 3) A to USDT (vend position ouverte Coin A ou Coin B vers USDT, avec "Nahazo USDT Nitombo" / "Nihena")
   const executeAbToUsdt = useCallback(
     async (reason: 'MANUAL_RETOUR' | 'STOP_LOSS' = 'MANUAL_RETOUR') => {
-      if (!sessionToken || !holding || cyclePhase === 'USDT') return;
+      if (!sessionToken) return;
+      if (cyclePhase === 'USDT' || !holding) {
+        if (reason !== 'STOP_LOSS') {
+          const msg = 'Aucune position ouverte à vendre en USDT.';
+          setActionError(msg);
+          onNotify?.(msg);
+        }
+        return;
+      }
       if (reason === 'STOP_LOSS' && slGuardBusyRef.current) return;
       if (submittingAction && reason !== 'STOP_LOSS') return;
 
       if (reason === 'STOP_LOSS') slGuardBusyRef.current = true;
       setActionError(null);
+      setStatusMessage(null);
       setSubmittingAction(reason === 'STOP_LOSS' ? 'STOP_LOSS' : 'AB_TO_USDT');
+
       try {
         const res = await apiRequest<{
           ok: boolean;
@@ -660,7 +840,7 @@ export function useManualTradeExchange(params: {
         }>('/api/manual-exchange/ab-to-usdt', {
           method: 'POST',
           token: sessionToken,
-          timeoutMs: 12000,
+          timeoutMs: 14000,
           body: {
             heldSymbol: holding.symbol,
             qty: holding.qty,
@@ -676,7 +856,7 @@ export function useManualTradeExchange(params: {
         });
 
         if (!res?.ok) {
-          const msg = res?.error || `Échec retour ${holding.symbol} → USDT`;
+          const msg = res?.error || `Échec vente ${holding.symbol} → USDT`;
           setActionError(msg);
           onNotify?.(msg);
           return;
@@ -684,23 +864,38 @@ export function useManualTradeExchange(params: {
 
         const now = Date.now();
         const { dateStr, timeStr } = formatDateTimeFr(now);
-        const priceAVal = holding.entryPriceA;
-        const priceBVal = holding.symbol === holding.coinB ? res.exitPrice : holding.entryPriceB || 0;
+        const priceAVal = Number(
+          (holding.symbol === holding.coinA ? res.exitPrice : holding.entryPriceA).toFixed(6)
+        );
+        const priceBVal = Number(
+          (holding.symbol === holding.coinB ? res.exitPrice : holding.entryPriceB || 0).toFixed(6)
+        );
+
+        const usdtSpent = holding.initialAmountUsdt;
+        const usdtReceived = Number((res.proceedsUsdt || 0).toFixed(6));
+        const resultLabel: ManualExchangeHistoryEntry['resultLabel'] =
+          usdtReceived > usdtSpent
+            ? 'Nahazo USDT Nitombo'
+            : usdtReceived < usdtSpent
+            ? 'Nahazo USDT Nihena'
+            : 'Nahazo USDT Mitovy';
 
         setExchangeCount(c => c + 1);
         if (res.pnlUsd >= 0) {
-          setTotalProfitUsd(p => Number((p + res.pnlUsd).toFixed(4)));
+          setTotalProfitUsd(p => Number((p + res.pnlUsd).toFixed(6)));
           setTotalProfitAr(p => Math.round(p + res.pnlAr));
         } else {
-          setTotalLossUsd(l => Number((l + Math.abs(res.pnlUsd)).toFixed(4)));
+          setTotalLossUsd(l => Number((l + Math.abs(res.pnlUsd)).toFixed(6)));
           setTotalLossAr(l => Math.round(l + Math.abs(res.pnlAr)));
         }
 
-        // Capital = Capital + Profit (réutilisé ensemble au cycle suivant)
+        // Capital = Capital + Profit
         setCapitalUsdt(prev => {
-          const base = prev && prev > 0 ? prev : holding.initialAmountUsdt;
+          const base = prev && prev > 0 ? prev : usdtSpent;
           const compounded = Number(Math.max(0, base + res.pnlUsd).toFixed(4));
-          return res.usdtBalance > 0 ? Number(Math.min(res.usdtBalance, compounded).toFixed(4)) || res.usdtBalance : compounded;
+          return res.usdtBalance > 0
+            ? Number(Math.min(res.usdtBalance, compounded).toFixed(4)) || res.usdtBalance
+            : compounded;
         });
 
         setBybitUsdtBalance(res.usdtBalance);
@@ -725,27 +920,31 @@ export function useManualTradeExchange(params: {
             coinB: holding.coinB,
             priceA: priceAVal,
             priceB: priceBVal,
-            amountUsdt: holding.initialAmountUsdt,
+            qty: Number(holding.qty.toFixed(8)),
+            amountUsdt: usdtReceived,
+            usdtSpent,
+            usdtReceived,
+            resultLabel,
             pnlUsd: res.pnlUsd,
             pnlAr: res.pnlAr,
             pnlPct: res.pnlPct,
             note:
               reason === 'STOP_LOSS'
-                ? `STOP LOSS -2% AUTO · ${holding.symbol} clôturé en USDT`
-                : `Cycle Retour · ${holding.symbol} → USDT (Capital + Profit réinvesti)`
+                ? `STOP LOSS -2% AUTO · ${resultLabel} (${usdtReceived.toFixed(4)} / ${usdtSpent.toFixed(2)} USDT)`
+                : `${holding.symbol} to USDT · ${resultLabel} (${usdtReceived.toFixed(4)} / ${usdtSpent.toFixed(2)} USDT)`
           },
           ...prev
         ]);
 
         const msg =
           reason === 'STOP_LOSS'
-            ? `STOP LOSS -2% ACTIVE : ${holding.symbol} clôturé en USDT (${res.pnlPct.toFixed(2)}%)`
-            : `✓ Cycle Retour terminé (${res.soldSymbol} → USDT : ${res.pnlUsd >= 0 ? '+' : ''}${res.pnlUsd.toFixed(3)} USDT / ${res.pnlPct >= 0 ? '+' : ''}${res.pnlPct.toFixed(2)}%)`;
+            ? `STOP LOSS -2% ACTIVE : ${holding.symbol} → USDT (${resultLabel})`
+            : `✓ ${holding.symbol} to USDT : ${resultLabel} (${usdtReceived.toFixed(4)} USDT)`;
         setStatusMessage(msg);
         onNotify?.(msg);
         void loadMarketData();
       } catch (err) {
-        const msg = err instanceof Error ? err.message : `Erreur retour ${holding.symbol} → USDT`;
+        const msg = err instanceof Error ? err.message : `Erreur ${holding.symbol} to USDT`;
         setActionError(msg);
         onNotify?.(msg);
       } finally {
@@ -756,7 +955,7 @@ export function useManualTradeExchange(params: {
     [sessionToken, holding, cyclePhase, submittingAction, loadMarketData, onNotify]
   );
 
-  // Stop Loss automatique -2% (actif même en mode Manuel)
+  // Stop Loss automatique -2%
   useEffect(() => {
     if (!shouldPoll || !liveHoldingMetrics || cyclePhase === 'USDT' || submittingAction) return;
     if (liveHoldingMetrics.legPnlPct <= STOP_LOSS_PCT || liveHoldingMetrics.totalPnlPct <= STOP_LOSS_PCT) {
@@ -785,8 +984,10 @@ export function useManualTradeExchange(params: {
     setCandleInterval,
     investPct,
     investPctInput,
+    exactOneDollarMode,
     updateInvestPct,
     finalizeInvestPctInput,
+    selectMinOneDollar,
     bybitConnected,
     bybitUsdtBalance,
     bybitCapitalAr,
@@ -798,6 +999,8 @@ export function useManualTradeExchange(params: {
     liveHoldingMetrics,
     coinASnapshot,
     coinBSnapshot,
+    liveTickA,
+    liveTickB,
     marketLoading,
     submittingAction,
     actionError,

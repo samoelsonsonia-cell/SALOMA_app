@@ -12,7 +12,8 @@ import {
   ShieldAlert,
   Trash2,
   TrendingDown,
-  TrendingUp
+  TrendingUp,
+  X
 } from 'lucide-react';
 import type { BotExchangeCandleItem, BotExchangePairItem } from '../hooks/useBotExchangeEngine.ts';
 import type {
@@ -24,6 +25,17 @@ interface ManualTradeExchangePanelProps {
   engine: ReturnType<typeof useManualTradeExchange>;
   formatCoinPrice: (price: number) => string;
   onReturnToSpot?: () => void;
+}
+
+function formatPrice6(price: number): string {
+  if (!Number.isFinite(price) || price <= 0) return '0.000000';
+  if (price < 0.0001) return price.toFixed(8);
+  return price.toFixed(6);
+}
+
+function formatQty8(qty: number): string {
+  if (!Number.isFinite(qty) || qty <= 0) return '0.00000000';
+  return qty.toFixed(8);
 }
 
 function renderSignalBadge(signal: 'FORT' | 'MOYEN' | 'FAIBLE') {
@@ -52,7 +64,7 @@ function renderMiniCandles(candles: BotExchangeCandleItem[], currentPrice: numbe
   const list = candles.slice(-24);
   if (list.length === 0) {
     return (
-      <div className="h-28 flex items-center justify-center text-[10px] text-purple-300/70">
+      <div className="h-24 flex items-center justify-center text-[10px] text-purple-300/70">
         Chargement bougies Bybit Spot...
       </div>
     );
@@ -67,7 +79,7 @@ function renderMiniCandles(candles: BotExchangeCandleItem[], currentPrice: numbe
   const stepX = 240 / Math.max(1, list.length);
 
   return (
-    <svg className="w-full h-28" viewBox="0 0 244 100" preserveAspectRatio="none">
+    <svg className="w-full h-24" viewBox="0 0 244 100" preserveAspectRatio="none">
       {list.map((c, idx) => {
         const x = 2 + idx * stepX;
         const w = Math.max(3, stepX - 2.5);
@@ -93,9 +105,31 @@ function renderMiniCandles(candles: BotExchangeCandleItem[], currentPrice: numbe
   );
 }
 
+function PressureBar({ buyPct, sellPct }: { buyPct: number; sellPct: number }) {
+  const safeBuy = Math.min(100, Math.max(0, buyPct));
+  const safeSell = Math.min(100, Math.max(0, sellPct));
+  return (
+    <div className="space-y-0.5 pt-0.5">
+      <div className="h-2 w-full rounded-full overflow-hidden bg-[#0D0720] border border-purple-500/30 flex">
+        <div
+          className="h-full bg-emerald-500 transition-all duration-300"
+          style={{ width: `${safeBuy}%` }}
+        />
+        <div
+          className="h-full bg-rose-500 transition-all duration-300"
+          style={{ width: `${safeSell}%` }}
+        />
+      </div>
+      <div className="flex items-center justify-between text-[8px] font-mono-num font-bold">
+        <span className="text-emerald-400">Bid {safeBuy.toFixed(0)}%</span>
+        <span className="text-rose-400">Ask {safeSell.toFixed(0)}%</span>
+      </div>
+    </div>
+  );
+}
+
 export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> = ({
   engine,
-  formatCoinPrice,
   onReturnToSpot
 }) => {
   const {
@@ -109,8 +143,10 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
     setCandleInterval,
     investPct,
     investPctInput,
+    exactOneDollarMode,
     updateInvestPct,
     finalizeInvestPctInput,
+    selectMinOneDollar,
     bybitConnected,
     bybitUsdtBalance,
     bybitCapitalAr,
@@ -122,6 +158,8 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
     liveHoldingMetrics,
     coinASnapshot,
     coinBSnapshot,
+    liveTickA,
+    liveTickB,
     submittingAction,
     actionError,
     statusMessage,
@@ -148,111 +186,166 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
 
   const filteredPairsA = useMemo(() => {
     const q = searchA.trim().toUpperCase();
-    if (!q) return pairs;
-    return pairs.filter(p => p.symbol.includes(q) || p.pair.includes(q));
+    if (!q) return [];
+    return pairs.filter(p => p.symbol.includes(q) || p.pair.includes(q)).slice(0, 40);
   }, [pairs, searchA]);
 
   const filteredPairsB = useMemo(() => {
     const q = searchB.trim().toUpperCase();
-    if (!q) return pairs;
-    return pairs.filter(p => p.symbol.includes(q) || p.pair.includes(q));
+    if (!q) return [];
+    return pairs.filter(p => p.symbol.includes(q) || p.pair.includes(q)).slice(0, 40);
   }, [pairs, searchB]);
 
   const tickerA = useMemo(() => pairs.find(p => p.symbol === coinA), [pairs, coinA]);
   const tickerB = useMemo(() => pairs.find(p => p.symbol === coinB), [pairs, coinB]);
 
-  const priceA = coinASnapshot?.price || tickerA?.price || 0;
-  const pctA = coinASnapshot?.change24hPct ?? tickerA?.change24hPct ?? 0;
-  const priceB = coinBSnapshot?.price || tickerB?.price || 0;
-  const pctB = coinBSnapshot?.change24hPct ?? tickerB?.change24hPct ?? 0;
+  const priceA = liveTickA?.price || coinASnapshot?.price || tickerA?.price || 0;
+  const pctTantaraA = liveTickA?.change24hPct ?? coinASnapshot?.change24hPct ?? tickerA?.change24hPct ?? 0;
+  const pctAnkehitrinyA = liveTickA?.pctAnkehitriny10s ?? 0;
+  const buyPressureA =
+    liveTickA?.buyPressurePct ??
+    (coinASnapshot?.orderbook
+      ? (coinASnapshot.orderbook.bidDepthUsdt /
+          Math.max(1e-6, coinASnapshot.orderbook.bidDepthUsdt + coinASnapshot.orderbook.askDepthUsdt)) *
+        100
+      : 50);
+  const sellPressureA = 100 - buyPressureA;
 
-  const canBuyCoinA =
-    cyclePhase === 'USDT' &&
-    !stopLossTriggeredAt &&
-    !submittingAction &&
-    bybitConnected &&
-    bybitUsdtBalance >= 1.0 &&
-    investUsdt >= 1.0 &&
-    coinA !== coinB;
+  const priceB = liveTickB?.price || coinBSnapshot?.price || tickerB?.price || 0;
+  const pctTantaraB = liveTickB?.change24hPct ?? coinBSnapshot?.change24hPct ?? tickerB?.change24hPct ?? 0;
+  const pctAnkehitrinyB = liveTickB?.pctAnkehitriny10s ?? 0;
+  const buyPressureB =
+    liveTickB?.buyPressurePct ??
+    (coinBSnapshot?.orderbook
+      ? (coinBSnapshot.orderbook.bidDepthUsdt /
+          Math.max(1e-6, coinBSnapshot.orderbook.bidDepthUsdt + coinBSnapshot.orderbook.askDepthUsdt)) *
+        100
+      : 50);
+  const sellPressureB = 100 - buyPressureB;
 
-  const canExchangeToB =
-    cyclePhase === 'HOLDING_A' &&
-    !stopLossTriggeredAt &&
-    !submittingAction &&
-    Boolean(holding) &&
-    coinB !== (holding?.coinA || coinA);
+  const estCoinAQty = priceA > 0 ? investUsdt / priceA : 0;
+  const estUsdtValueA = holding
+    ? liveHoldingMetrics?.estimatedValueUsdt || holding.currentAmountUsdt
+    : Number((investUsdt * 0.999).toFixed(4));
+  const estCoinBQtyFromA =
+    priceB > 0
+      ? (holding ? liveHoldingMetrics?.estimatedValueUsdt || holding.currentAmountUsdt : investUsdt) / priceB
+      : 0;
 
-  const canAbToUsdt =
-    (cyclePhase === 'HOLDING_B' || cyclePhase === 'HOLDING_A') &&
-    !submittingAction &&
-    Boolean(holding);
+  // Bouton BUY clickable tant que le cycle est en USDT (validation claire au clic si < 1$)
+  const buyDisabled = cyclePhase !== 'USDT' || Boolean(stopLossTriggeredAt) || Boolean(submittingAction);
+  const aToUsdtDisabled = cyclePhase === 'USDT' || Boolean(submittingAction);
+  const exchangeABDisabled = cyclePhase !== 'HOLDING_A' || Boolean(stopLossTriggeredAt) || Boolean(submittingAction);
 
-  const renderPairSelectorColumn = (
-    sideLabel: string,
+  const renderCompactPairSelector = (
+    title: string,
     selectedSym: string,
+    priceVal: number,
+    pctTantara: number,
     onSelect: (sym: string) => void,
     searchVal: string,
     onSearchChange: (v: string) => void,
-    list: BotExchangePairItem[],
-    accentClass: string,
+    matches: BotExchangePairItem[],
+    accentBorder: string,
     otherSym: string
-  ) => (
-    <div className={`p-2.5 rounded-xl bg-[#150D2E] border ${accentClass} space-y-2 min-w-0`}>
-      <div className="flex items-center justify-between gap-1">
-        <span className="text-[11px] font-black text-white truncate">{sideLabel}</span>
-        <span className="font-mono-num font-black text-[11px] px-1.5 py-0.5 rounded bg-[#23154D] text-emerald-300 shrink-0">
-          {selectedSym}/USDT
-        </span>
-      </div>
-      <div className="relative">
-        <Search className="w-3.5 h-3.5 text-purple-300 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
-        <input
-          type="text"
-          value={searchVal}
-          onChange={e => onSearchChange(e.target.value)}
-          placeholder={`Chercher (${pairs.length || 381} Spot)...`}
-          className="w-full pl-7 pr-2 py-1.5 rounded-lg bg-[#0D0720] border border-purple-500/40 text-white text-[11px] font-bold placeholder:text-purple-400/60 focus:outline-none focus:border-emerald-400"
-        />
-      </div>
-      <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
-        {pairsLoading && list.length === 0 ? (
-          <div className="text-[10px] text-purple-300 text-center py-3">Chargement paires Spot...</div>
-        ) : list.length === 0 ? (
-          <div className="text-[10px] text-purple-400 text-center py-3">Aucune paire trouvée</div>
+  ) => {
+    const isSearching = searchVal.trim().length > 0;
+    const isUp = pctTantara >= 0;
+
+    return (
+      <div className={`p-2.5 rounded-xl bg-[#150D2E] border ${accentBorder} space-y-2 min-w-0 relative`}>
+        <div className="flex items-center justify-between gap-1">
+          <span className="text-[10px] font-black text-purple-200 truncate">{title}</span>
+          <span className="text-[9px] font-mono-num text-purple-300">
+            {pairs.length || 381} Spot
+          </span>
+        </div>
+
+        {/* Barre de recherche : la liste apparaît UNIQUEMENT quand l'utilisateur tape */}
+        <div className="relative">
+          <Search className="w-3.5 h-3.5 text-purple-300 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={searchVal}
+            onChange={e => onSearchChange(e.target.value)}
+            placeholder={`Recherche ${title}...`}
+            className="w-full pl-7 pr-6 py-1.5 rounded-lg bg-[#0D0720] border border-purple-500/40 text-white text-[11px] font-bold placeholder:text-purple-400/60 focus:outline-none focus:border-emerald-400"
+          />
+          {isSearching && (
+            <button
+              type="button"
+              onClick={() => onSearchChange('')}
+              aria-label="Fermer recherche"
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 text-purple-300 hover:text-white"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        {isSearching ? (
+          <div className="max-h-40 overflow-y-auto space-y-1 rounded-lg bg-[#0D0720] p-1 border border-purple-500/40">
+            {pairsLoading && matches.length === 0 ? (
+              <div className="text-[10px] text-purple-300 text-center py-2">Chargement...</div>
+            ) : matches.length === 0 ? (
+              <div className="text-[10px] text-purple-400 text-center py-2">Aucune paire trouvée</div>
+            ) : (
+              matches.map(p => {
+                const isSameAsOther = p.symbol === otherSym;
+                const up = p.change24hPct >= 0;
+                return (
+                  <button
+                    key={p.symbol}
+                    type="button"
+                    disabled={isSameAsOther}
+                    onClick={() => {
+                      onSelect(p.symbol);
+                      onSearchChange('');
+                    }}
+                    className={`w-full px-2 py-1.5 rounded-md text-left flex items-center justify-between gap-1 text-[10px] transition ${
+                      isSameAsOther
+                        ? 'opacity-40 cursor-not-allowed bg-[#150D2E]'
+                        : 'bg-[#150D2E] hover:bg-[#7C3AED]/40 text-white border border-purple-500/20'
+                    }`}
+                  >
+                    <span className="font-mono-num font-black truncate">{p.symbol}/USDT</span>
+                    <span className="font-mono-num flex items-center gap-1 shrink-0">
+                      <span className="text-purple-200">${formatPrice6(p.price)}</span>
+                      <span className={up ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
+                        {up ? '+' : ''}
+                        {p.change24hPct.toFixed(2)}%
+                      </span>
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
         ) : (
-          list.map(p => {
-            const isSelected = p.symbol === selectedSym;
-            const isSameAsOther = p.symbol === otherSym;
-            const isUp = p.change24hPct >= 0;
-            return (
-              <button
-                key={p.symbol}
-                type="button"
-                disabled={isSameAsOther}
-                onClick={() => onSelect(p.symbol)}
-                className={`w-full px-2 py-1.5 rounded-lg text-left flex items-center justify-between gap-1 text-[10px] transition ${
-                  isSelected
-                    ? 'bg-[#7C3AED] border border-purple-300 text-white font-black'
-                    : isSameAsOther
-                    ? 'bg-[#100926]/40 text-purple-500/50 cursor-not-allowed'
-                    : 'bg-[#100926] hover:bg-[#1E1245] text-purple-100 border border-purple-500/20'
+          /* UNIQUEMENT la paire choisie affichée */
+          <div className="p-2 rounded-lg bg-[#0D0720] border border-purple-500/35 space-y-0.5">
+            <div className="flex items-center justify-between gap-1">
+              <span className="font-mono-num font-black text-xs text-white truncate">
+                {selectedSym}/USDT
+              </span>
+              <span
+                className={`font-mono-num font-black text-[10px] ${
+                  isUp ? 'text-emerald-400' : 'text-rose-400'
                 }`}
               >
-                <span className="font-mono-num font-bold truncate">{p.symbol}</span>
-                <span className="flex items-center gap-1 shrink-0 font-mono-num">
-                  <span className="text-purple-200">${formatCoinPrice(p.price)}</span>
-                  <span className={isUp ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
-                    {isUp ? '+' : ''}
-                    {p.change24hPct.toFixed(1)}%
-                  </span>
-                </span>
-              </button>
-            );
-          })
+                {isUp ? '+' : ''}
+                {pctTantara.toFixed(2)}%
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-1 text-[10px] font-mono-num">
+              <span className="text-purple-300">Tantara Bybit</span>
+              <span className="text-emerald-300 font-bold">${formatPrice6(priceVal)}</span>
+            </div>
+          </div>
         )}
       </div>
-    </div>
-  );
+    );
+  };
 
   const renderOrderbookCard = (
     title: string,
@@ -282,16 +375,16 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
 
         <div className="flex items-center justify-between text-[9px] font-mono-num px-1.5 py-1 rounded bg-[#100926] border border-purple-500/20">
           <span className={snap?.volumeOk ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
-            Vol 24h: ${snap ? Math.round(snap.turnover24h).toLocaleString('fr-FR') : '—'}
+            Vol: ${snap ? Math.round(snap.turnover24h).toLocaleString('fr-FR') : '—'}
           </span>
           <span className={book?.isRealLiquid ? 'text-emerald-300 font-bold' : 'text-amber-300 font-bold'}>
-            {book?.isRealLiquid ? 'Liquidité OK' : 'Liquidité faible'}
+            {book?.isRealLiquid ? 'Liquidité OK' : 'Vérif. livre'}
           </span>
         </div>
 
         {!book ? (
           <div className="py-4 text-center text-[10px] text-purple-300/70">
-            Chargement carnet d&apos;ordres réel Bybit...
+            Chargement carnet d&apos;ordres Bybit...
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-1.5 text-[9px] font-mono-num">
@@ -306,7 +399,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                     className="absolute left-0 top-0 bottom-0 bg-emerald-500/15"
                     style={{ width: `${b.depthPct}%` }}
                   />
-                  <span className="text-emerald-300 font-bold z-10">${formatCoinPrice(b.price)}</span>
+                  <span className="text-emerald-300 font-bold z-10">${formatPrice6(b.price)}</span>
                   <span className="text-purple-100 z-10">{b.qty.toFixed(2)}</span>
                 </div>
               ))}
@@ -322,7 +415,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                     className="absolute right-0 top-0 bottom-0 bg-rose-500/15"
                     style={{ width: `${a.depthPct}%` }}
                   />
-                  <span className="text-rose-300 font-bold z-10">${formatCoinPrice(a.price)}</span>
+                  <span className="text-rose-300 font-bold z-10">${formatPrice6(a.price)}</span>
                   <span className="text-purple-100 z-10">{a.qty.toFixed(2)}</span>
                 </div>
               ))}
@@ -333,9 +426,22 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
     );
   };
 
+  const renderAnkehitrinyRow = (pct: number) => {
+    const isPos = pct >= 0;
+    return (
+      <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
+        <span className="text-purple-300 truncate">SALOMA 10s:</span>
+        <span className={`font-black ${isPos ? 'text-emerald-400' : 'text-rose-400'}`}>
+          {pct > 0 ? '+' : ''}
+          {pct.toFixed(2)}%
+        </span>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-3">
-      {/* BADGE STOP LOSS -2% ACTIVE (TOUJOURS VISIBLE) */}
+      {/* BADGE STOP LOSS -2% ACTIVE */}
       <div className="px-3 py-2 rounded-xl bg-rose-600/20 border-2 border-rose-500 flex items-center justify-between gap-2 shadow-[0_0_12px_rgba(244,63,94,0.2)]">
         <div className="flex items-center gap-2 min-w-0">
           <span className="w-2.5 h-2.5 rounded-sm bg-rose-500 animate-pulse shrink-0" />
@@ -344,24 +450,26 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
           </span>
         </div>
         <span className="font-mono-num text-[10px] font-bold text-rose-200 shrink-0">
-          SPOT ONLY · MIN 1$
+          SPOT ONLY · 1$ MINI
         </span>
       </div>
 
-      {/* 1. TOP - COIN SELECTION (LEFT: COIN A | RIGHT: COIN B) */}
-      <div className="p-3 rounded-2xl bg-[#1D1240] border-2 border-[#8B5CF6]/55 space-y-2.5">
+      {/* 1. TOP - COIN SELECTION (RECHERCHE + COIN CHOISI UNIQUEMENT) */}
+      <div className="p-3 rounded-2xl bg-[#1D1240] border-2 border-[#8B5CF6]/55 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-black text-white">
-            1. Sélection Paires Bybit Spot ({pairs.length || 381} paires)
+            1. Sélection Coin A &amp; Coin B (Bybit Spot)
           </span>
           <span className="text-[10px] font-mono-num font-bold text-emerald-300">
             {coinA} → {coinB}
           </span>
         </div>
         <div className="grid grid-cols-2 gap-2">
-          {renderPairSelectorColumn(
+          {renderCompactPairSelector(
             'Coin A',
             coinA,
+            priceA,
+            pctTantaraA,
             setCoinA,
             searchA,
             setSearchA,
@@ -369,9 +477,11 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
             'border-rose-400/45',
             coinB
           )}
-          {renderPairSelectorColumn(
+          {renderCompactPairSelector(
             'Coin B',
             coinB,
+            priceB,
+            pctTantaraB,
             setCoinB,
             searchB,
             setSearchB,
@@ -382,7 +492,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
         </div>
       </div>
 
-      {/* 2. SOLDE (USDT + ARIARY MGA RÉEL) */}
+      {/* 2. SOLDE BYBIT RÉEL (USDT + ARIARY MGA) */}
       <div className="p-3.5 rounded-2xl bg-[#1D1240] border-2 border-[#8B5CF6]/55 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-black text-white">2. Solde Bybit réel</span>
@@ -412,30 +522,38 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
         </div>
         <div className="flex items-center justify-between text-[10px] font-mono-num px-2 py-1.5 rounded-xl bg-[#150D2E] border border-purple-500/25">
           <span className="text-purple-200">
-            Statut Cycle :{' '}
+            État :{' '}
             <strong className="text-emerald-300">
               {cyclePhase === 'USDT'
-                ? 'En USDT (Prêt pour BUY Coin A)'
+                ? 'En USDT (Prêt BUY Coin A)'
                 : cyclePhase === 'HOLDING_A'
-                ? `En Coin A (${holding?.coinA || coinA}) — Prêt pour ÉCHANGE → ${coinB}`
-                : `En Coin B (${holding?.coinB || coinB}) — Cycle Retour requis`}
+                ? `En ${holding?.coinA || coinA} — Prêt A to USDT ou Échange A to B`
+                : `En ${holding?.coinB || coinB} — Retour A to USDT requis`}
             </strong>
           </span>
           {holding && (
             <span className="text-amber-300 font-bold shrink-0">
-              {(heldAssetBalance ?? holding.qty).toFixed(4)} {holding.symbol}
+              {formatQty8(heldAssetBalance ?? holding.qty)} {holding.symbol}
             </span>
           )}
         </div>
       </div>
 
-      {/* 3. INVESTISSEMENT (SLIDER + INPUT MANUEL 10% À 100%) */}
+      {/* 3. INVESTISSEMENT (1$ MINI + SLIDER + INPUT MANUEL 10% À 100%) */}
       <div className="p-3.5 rounded-2xl bg-[#1D1240] border-2 border-[#8B5CF6]/55 space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-black text-white">3. Investissement (10% à 100%)</span>
-          <span className="text-[10px] font-mono-num font-bold text-emerald-300">
-            Capital = Capital + Profit ({effectiveCapitalUsdt.toFixed(2)} USDT)
-          </span>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <span className="text-xs font-black text-white">3. Investissement (1$ MINI · 10%-100%)</span>
+          <button
+            type="button"
+            onClick={selectMinOneDollar}
+            className={`px-2 py-0.5 rounded-lg text-[10px] font-mono-num font-black border transition ${
+              exactOneDollarMode
+                ? 'bg-emerald-500 text-slate-950 border-emerald-300'
+                : 'bg-[#150D2E] border-emerald-400/50 text-emerald-300 hover:bg-emerald-500/20'
+            }`}
+          >
+            1$ MINI
+          </button>
         </div>
 
         <div className="flex items-center gap-2.5">
@@ -463,13 +581,21 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
           </div>
         </div>
 
-        <div className="p-2.5 rounded-xl bg-[#150D2E] border border-emerald-500/40 flex items-center justify-between gap-2">
-          <span className="font-mono-num font-black text-xs text-emerald-300">
-            Investissement: {investPct}% = {investUsdt.toFixed(2)} USDT
-          </span>
-          <span className="font-mono-num text-[10px] text-purple-200 shrink-0">
-            ≈ {Math.round(investUsdt * usdToMga).toLocaleString('fr-FR')} Ar
-          </span>
+        <div className="p-2.5 rounded-xl bg-[#150D2E] border border-emerald-500/40 space-y-0.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono-num font-black text-xs text-emerald-300">
+              Investissement: {investPct}% = {investUsdt.toFixed(2)} USDT
+            </span>
+            <span className="font-mono-num text-[10px] text-purple-200 shrink-0">
+              ≈ {Math.round(investUsdt * usdToMga).toLocaleString('fr-FR')} Ar
+            </span>
+          </div>
+          <div className="flex items-center justify-between text-[10px] font-mono-num text-purple-300">
+            <span>Capital actif : {effectiveCapitalUsdt.toFixed(2)} USDT</span>
+            <span>
+              ≈ {formatQty8(estCoinAQty)} {coinA}
+            </span>
+          </div>
         </div>
       </div>
 
@@ -496,7 +622,6 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
         </div>
 
         <div className="grid grid-cols-2 gap-2">
-          {/* Bougie Coin A */}
           <div className="p-2 rounded-xl bg-[#150D2E] border border-rose-500/35 space-y-1.5">
             <div className="flex items-center justify-between gap-1 flex-wrap">
               <span className="font-black text-[11px] text-white">{coinA}/USDT</span>
@@ -506,18 +631,14 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
               {renderMiniCandles(coinASnapshot?.candles || [], priceA)}
             </div>
             <div className="flex items-center justify-between text-[9px] font-mono-num text-purple-200">
-              <span>${formatCoinPrice(priceA)}</span>
-              <span className={pctA >= 0 ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
-                {pctA >= 0 ? '+' : ''}
-                {pctA.toFixed(2)}%
+              <span>${formatPrice6(priceA)}</span>
+              <span className={pctTantaraA >= 0 ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
+                {pctTantaraA >= 0 ? '+' : ''}
+                {pctTantaraA.toFixed(2)}%
               </span>
             </div>
-            <span className="text-[9px] text-purple-300 block truncate">
-              {coinASnapshot?.signalReason || 'Analyse bougie...'}
-            </span>
           </div>
 
-          {/* Bougie Coin B */}
           <div className="p-2 rounded-xl bg-[#150D2E] border border-emerald-500/35 space-y-1.5">
             <div className="flex items-center justify-between gap-1 flex-wrap">
               <span className="font-black text-[11px] text-white">{coinB}/USDT</span>
@@ -527,20 +648,18 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
               {renderMiniCandles(coinBSnapshot?.candles || [], priceB)}
             </div>
             <div className="flex items-center justify-between text-[9px] font-mono-num text-purple-200">
-              <span>${formatCoinPrice(priceB)}</span>
-              <span className={pctB >= 0 ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
-                {pctB >= 0 ? '+' : ''}
-                {pctB.toFixed(2)}%
+              <span>${formatPrice6(priceB)}</span>
+              <span className={pctTantaraB >= 0 ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
+                {pctTantaraB >= 0 ? '+' : ''}
+                {pctTantaraB.toFixed(2)}%
               </span>
             </div>
-            <span className="text-[9px] text-purple-300 block truncate">
-              {coinBSnapshot?.signalReason || 'Analyse bougie...'}
-            </span>
           </div>
         </div>
       </div>
 
-      {/* 5. MIDDLE - 3 BUTTONS IN ONE FRAME, CENTER */}
+      {/* 5. MIDDLE - 3 COLONNES GAUCHE -> DROITE DANS UN SEUL CADRE AU CENTRE :
+          [BUY Coin A] | [A to USDT] | [Échange A to B] */}
       <div
         ref={tradeFrameRef}
         className="p-3.5 rounded-2xl bg-[#1D1240] border-2 border-emerald-400/60 shadow-[0_0_20px_rgba(16,185,129,0.18)] space-y-3"
@@ -548,14 +667,13 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <span className="text-xs font-black text-white flex items-center gap-1.5">
             <Repeat className="w-4 h-4 text-emerald-400" />
-            5. Exécution Cycle Aller &amp; Retour (SPOT ONLY)
+            5. Trade Échange (SPOT ONLY · Cycle Aller/Retour)
           </span>
           <span className="text-[10px] font-mono-num font-black text-rose-300">
             STOP LOSS -2% ACTIVE
           </span>
         </div>
 
-        {/* Alerte blocage Stop Loss -2% si déclenché */}
         {stopLossTriggeredAt && (
           <div className="p-2.5 rounded-xl bg-rose-600/25 border-2 border-rose-500 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
@@ -574,12 +692,11 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
           </div>
         )}
 
-        {/* Position ouverte + suivi SL -2% en direct */}
         {liveHoldingMetrics && holding && (
           <div className="p-2.5 rounded-xl bg-[#150D2E] border border-emerald-400/50 space-y-1 text-[10px] font-mono-num">
             <div className="flex items-center justify-between gap-2">
               <span className="font-black text-emerald-300">
-                Position active : {holding.symbol} ({cyclePhase === 'HOLDING_A' ? 'Cycle Aller 1/2' : 'Cycle Aller 2/2 → Retour requis'})
+                Position : {formatQty8(holding.qty)} {holding.symbol}
               </span>
               <span
                 className={`font-black ${
@@ -588,22 +705,22 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
               >
                 {liveHoldingMetrics.totalPnlPct >= 0 ? '+' : ''}
                 {liveHoldingMetrics.totalPnlPct.toFixed(2)}% ({liveHoldingMetrics.totalPnlUsd >= 0 ? '+' : ''}
-                {liveHoldingMetrics.totalPnlUsd.toFixed(3)} USDT)
+                {liveHoldingMetrics.totalPnlUsd.toFixed(4)} USDT)
               </span>
             </div>
             <div className="flex items-center justify-between text-purple-200">
-              <span>Entrée: ${formatCoinPrice(liveHoldingMetrics.entryPrice)}</span>
-              <span>Live: ${formatCoinPrice(liveHoldingMetrics.livePrice)}</span>
+              <span>Entrée: ${formatPrice6(liveHoldingMetrics.entryPrice)}</span>
+              <span>Live: ${formatPrice6(liveHoldingMetrics.livePrice)}</span>
               <span className="text-rose-300 font-bold">
-                SL -2%: ${formatCoinPrice(liveHoldingMetrics.stopLossPrice)}
+                SL -2%: ${formatPrice6(liveHoldingMetrics.stopLossPrice)}
               </span>
             </div>
           </div>
         )}
 
         {actionError && (
-          <div className="p-2.5 rounded-xl bg-amber-500/20 border border-amber-400/60 text-amber-200 text-[11px] font-bold flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+          <div className="p-2.5 rounded-xl bg-rose-500/20 border border-rose-400/70 text-rose-100 text-[11px] font-bold flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-300 shrink-0" />
             <span>{actionError}</span>
           </div>
         )}
@@ -615,114 +732,101 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
           </div>
         )}
 
-        {/* 3 BOUTONS CÔTE À CÔTE AU CENTRE DANS LE MÊME CADRE */}
+        {/* 3 COLONNES GAUCHE -> DROITE */}
         <div className="grid grid-cols-3 gap-2 items-end">
-          {/* Colonne 1 : Prix A + % A + BUY Coin A */}
-          <div className="space-y-1.5 text-center">
-            <div className="p-1.5 rounded-lg bg-[#150D2E] border border-purple-500/35 font-mono-num">
-              <span className="text-[9px] text-purple-300 block truncate">Prix {coinA}</span>
-              <span className="text-[11px] font-black text-white block truncate">
-                ${formatCoinPrice(priceA)}
-              </span>
-              <span
-                className={`text-[10px] font-black block ${
-                  pctA >= 0 ? 'text-emerald-300' : 'text-rose-300'
-                }`}
-              >
-                {pctA >= 0 ? '+' : ''}
-                {pctA.toFixed(2)}%
-              </span>
+          {/* COLONNE 1 (GAUCHE) : BUY Coin A */}
+          <div className="space-y-1.5">
+            <div className="p-2 rounded-xl bg-[#150D2E] border border-purple-500/35 space-y-1">
+              <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
+                <span className="text-purple-300 truncate">Prix {coinA}</span>
+                <span className="font-black text-white">${formatPrice6(priceA)}</span>
+              </div>
+              <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
+                <span className="text-purple-300 truncate">Tantara</span>
+                <span className={`font-black ${pctTantaraA >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                  {pctTantaraA >= 0 ? '+' : ''}
+                  {pctTantaraA.toFixed(2)}%
+                </span>
+              </div>
+              {renderAnkehitrinyRow(pctAnkehitrinyA)}
+              <PressureBar buyPct={buyPressureA} sellPct={sellPressureA} />
             </div>
             <button
               type="button"
-              disabled={!canBuyCoinA}
+              disabled={buyDisabled}
               onClick={() => void executeBuyCoinA()}
-              className="w-full min-h-[54px] py-2 px-1.5 rounded-xl bg-gradient-to-br from-emerald-600 to-emerald-500 text-white font-black text-[11px] shadow flex flex-col items-center justify-center gap-0.5 active:scale-95 transition disabled:opacity-35 disabled:cursor-not-allowed"
+              className="w-full min-h-[54px] py-2 px-1 rounded-xl bg-gradient-to-br from-emerald-600 to-emerald-500 text-white font-black text-[11px] shadow flex flex-col items-center justify-center gap-0.5 active:scale-95 transition disabled:opacity-35 disabled:cursor-not-allowed"
             >
               <TrendingUp className="w-3.5 h-3.5" />
-              <span className="leading-tight">
+              <span className="leading-tight text-center">
                 {submittingAction === 'BUY_A' ? 'BUY...' : `BUY ${coinA}`}
               </span>
             </button>
           </div>
 
-          {/* Colonne 2 : Prix B + % B + ÉCHANGE to Coin B */}
-          <div className="space-y-1.5 text-center">
-            <div className="p-1.5 rounded-lg bg-[#150D2E] border border-purple-500/35 font-mono-num">
-              <span className="text-[9px] text-purple-300 block truncate">Prix {coinB}</span>
-              <span className="text-[11px] font-black text-white block truncate">
-                ${formatCoinPrice(priceB)}
-              </span>
-              <span
-                className={`text-[10px] font-black block ${
-                  pctB >= 0 ? 'text-emerald-300' : 'text-rose-300'
-                }`}
-              >
-                {pctB >= 0 ? '+' : ''}
-                {pctB.toFixed(2)}%
-              </span>
+          {/* COLONNE 2 (MILIEU) : A to USDT */}
+          <div className="space-y-1.5">
+            <div className="p-2 rounded-xl bg-[#150D2E] border border-purple-500/35 space-y-1">
+              <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
+                <span className="text-purple-300 truncate">USDT reçu</span>
+                <span className="font-black text-amber-300">{estUsdtValueA.toFixed(4)}$</span>
+              </div>
+              <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
+                <span className="text-purple-300 truncate">Base</span>
+                <span className="font-bold text-purple-100">USDT 1$ (0%)</span>
+              </div>
+              {renderAnkehitrinyRow(pctAnkehitrinyA)}
+              <PressureBar buyPct={buyPressureA} sellPct={sellPressureA} />
             </div>
             <button
               type="button"
-              disabled={!canExchangeToB}
-              onClick={() => void executeExchangeToB()}
-              className="w-full min-h-[54px] py-2 px-1.5 rounded-xl bg-gradient-to-br from-[#7C3AED] to-indigo-600 text-white font-black text-[11px] shadow flex flex-col items-center justify-center gap-0.5 active:scale-95 transition disabled:opacity-35 disabled:cursor-not-allowed"
-            >
-              <ArrowRight className="w-3.5 h-3.5" />
-              <span className="leading-tight">
-                {submittingAction === 'EXCHANGE_B' ? 'ÉCHANGE...' : `ÉCHANGE to ${coinB}`}
-              </span>
-            </button>
-          </div>
-
-          {/* Colonne 3 : Info Retour + AB to USDT */}
-          <div className="space-y-1.5 text-center">
-            <div className="p-1.5 rounded-lg bg-[#150D2E] border border-purple-500/35 font-mono-num">
-              <span className="text-[9px] text-purple-300 block truncate">Cycle Retour</span>
-              <span className="text-[11px] font-black text-amber-300 block truncate">
-                {liveHoldingMetrics
-                  ? `${liveHoldingMetrics.estimatedValueUsdt.toFixed(2)} USDT`
-                  : 'En USDT'}
-              </span>
-              <span
-                className={`text-[10px] font-black block ${
-                  !liveHoldingMetrics
-                    ? 'text-purple-300'
-                    : liveHoldingMetrics.totalPnlPct >= 0
-                    ? 'text-emerald-300'
-                    : 'text-rose-300'
-                }`}
-              >
-                {liveHoldingMetrics
-                  ? `${liveHoldingMetrics.totalPnlPct >= 0 ? '+' : ''}${liveHoldingMetrics.totalPnlPct.toFixed(2)}%`
-                  : '0.00%'}
-              </span>
-            </div>
-            <button
-              type="button"
-              disabled={!canAbToUsdt}
+              disabled={aToUsdtDisabled}
               onClick={() => void executeAbToUsdt('MANUAL_RETOUR')}
-              className="w-full min-h-[54px] py-2 px-1.5 rounded-xl bg-gradient-to-br from-amber-500 to-orange-500 text-slate-950 font-black text-[11px] shadow flex flex-col items-center justify-center gap-0.5 active:scale-95 transition disabled:opacity-35 disabled:cursor-not-allowed"
+              className="w-full min-h-[54px] py-2 px-1 rounded-xl bg-gradient-to-br from-amber-500 to-orange-500 text-slate-950 font-black text-[11px] shadow flex flex-col items-center justify-center gap-0.5 active:scale-95 transition disabled:opacity-35 disabled:cursor-not-allowed"
             >
               <ArrowDown className="w-3.5 h-3.5" />
-              <span className="leading-tight">
+              <span className="leading-tight text-center">
                 {submittingAction === 'AB_TO_USDT' || submittingAction === 'STOP_LOSS'
-                  ? 'RETOUR...'
-                  : 'AB to USDT'}
+                  ? 'VENTE...'
+                  : 'A to USDT'}
+              </span>
+            </button>
+          </div>
+
+          {/* COLONNE 3 (DROITE) : Échange A to B */}
+          <div className="space-y-1.5">
+            <div className="p-2 rounded-xl bg-[#150D2E] border border-purple-500/35 space-y-1">
+              <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
+                <span className="text-purple-300 truncate">Prix {coinB}</span>
+                <span className="font-black text-white">${formatPrice6(priceB)}</span>
+              </div>
+              <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
+                <span className="text-purple-300 truncate">Qté est.</span>
+                <span className="font-bold text-emerald-300 truncate">
+                  {estCoinBQtyFromA > 0 ? estCoinBQtyFromA.toFixed(4) : '0.0000'}
+                </span>
+              </div>
+              {renderAnkehitrinyRow(pctAnkehitrinyB)}
+              <PressureBar buyPct={buyPressureB} sellPct={sellPressureB} />
+            </div>
+            <button
+              type="button"
+              disabled={exchangeABDisabled}
+              onClick={() => void executeExchangeToB()}
+              className="w-full min-h-[54px] py-2 px-1 rounded-xl bg-gradient-to-br from-[#7C3AED] to-indigo-600 text-white font-black text-[11px] shadow flex flex-col items-center justify-center gap-0.5 active:scale-95 transition disabled:opacity-35 disabled:cursor-not-allowed"
+            >
+              <ArrowRight className="w-3.5 h-3.5" />
+              <span className="leading-tight text-center">
+                {submittingAction === 'EXCHANGE_B' ? 'ÉCHANGE...' : 'Échange A to B'}
               </span>
             </button>
           </div>
         </div>
 
-        {/* Rappel cycle Aller / Retour */}
-        <div className="text-[10px] text-center text-purple-200 font-bold">
-          Cycle Aller: USDT → BUY {coinA} → ÉCHANGE {coinB} · Cycle Retour: {coinB} → AB to USDT (obligatoire avant nouveau cycle)
-        </div>
-
-        {/* Stats dans le même cadre : Nombre Échanges faits, Profit total, Perte totale */}
+        {/* Stats dans le même cadre */}
         <div className="grid grid-cols-3 gap-2 pt-2 border-t border-purple-500/30 text-center">
           <div className="p-2 rounded-xl bg-[#150D2E] border border-purple-500/30">
-            <span className="text-[9px] text-purple-300 block">Échanges faits</span>
+            <span className="text-[9px] text-purple-300 block">Nombre Échanges</span>
             <span className="font-mono-num font-black text-xs text-white">
               {exchangeCount}
             </span>
@@ -730,7 +834,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
           <div className="p-2 rounded-xl bg-[#150D2E] border border-emerald-500/35">
             <span className="text-[9px] text-purple-300 block">Profit total</span>
             <span className="font-mono-num font-black text-xs text-emerald-400 block">
-              +{totalProfitUsd.toFixed(3)} $
+              +{totalProfitUsd.toFixed(4)} $
             </span>
             <span className="font-mono-num text-[9px] text-emerald-300/80">
               +{totalProfitAr.toLocaleString('fr-FR')} Ar
@@ -739,7 +843,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
           <div className="p-2 rounded-xl bg-[#150D2E] border border-rose-500/35">
             <span className="text-[9px] text-purple-300 block">Perte totale</span>
             <span className="font-mono-num font-black text-xs text-rose-400 block">
-              -{totalLossUsd.toFixed(3)} $
+              -{totalLossUsd.toFixed(4)} $
             </span>
             <span className="font-mono-num text-[9px] text-rose-300/80">
               -{totalLossAr.toLocaleString('fr-FR')} Ar
@@ -756,7 +860,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
             6. Carnet d&apos;Ordres Live (Prix réel Bybit Spot)
           </span>
           <span className="text-[10px] font-mono-num text-emerald-300 font-bold">
-            Volume &amp; Liquidité vérifiés
+            Volume &amp; Liquidité réels
           </span>
         </div>
         <div className="grid grid-cols-2 gap-2">
@@ -770,7 +874,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <span className="text-xs font-black text-white flex items-center gap-1.5">
             <History className="w-3.5 h-3.5 text-emerald-400" />
-            7. Historique Trade Échange ({history.length})
+            7. Historique Échange ({history.length})
           </span>
           <div className="flex items-center gap-1.5">
             {confirmClear ? (
@@ -826,11 +930,13 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
             Aucun échange manuel effectué pour le moment.
           </div>
         ) : (
-          <div className="space-y-2 max-h-64 overflow-y-auto pr-0.5">
+          <div className="space-y-2 max-h-72 overflow-y-auto pr-0.5">
             {history.map(item => {
               const isSl = item.step === 'STOP_LOSS';
               const isRetour = item.step === 'RETOUR_USDT' || isSl;
-              const isProfit = item.pnlUsd >= 0;
+              const isGained = item.resultLabel === 'Nahazo USDT Nitombo' || item.pnlUsd > 0;
+              const isLost = item.resultLabel === 'Nahazo USDT Nihena' || item.pnlUsd < 0;
+
               return (
                 <div
                   key={item.id}
@@ -852,43 +958,68 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                           ? 'bg-rose-500/25 text-rose-200 border border-rose-400/50'
                           : isRetour
                           ? 'bg-amber-500/20 text-amber-200 border border-amber-400/50'
-                          : 'bg-[#7C3AED]/30 text-purple-100 border border-purple-400/40'
+                          : item.step === 'ALLER_A_TO_B'
+                          ? 'bg-[#7C3AED]/35 text-purple-100 border border-purple-400/50'
+                          : 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/50'
                       }`}
                     >
                       {isSl
                         ? 'STOP LOSS -2%'
                         : item.step === 'RETOUR_USDT'
-                        ? 'RETOUR USDT'
+                        ? 'A TO USDT'
                         : item.step === 'ALLER_A_TO_B'
-                        ? 'ÉCHANGE A→B'
-                        : 'BUY A'}
+                        ? 'ÉCHANGE A TO B'
+                        : `BUY ${item.coinA}`}
                     </span>
                   </div>
 
                   <div className="grid grid-cols-2 gap-1.5 font-mono-num">
                     <div className="text-white font-bold">
                       Coin A: <span className="text-rose-300">{item.coinA}</span> · Prix A:{' '}
-                      <span>${formatCoinPrice(item.priceA)}</span>
+                      <span>${formatPrice6(item.priceA)}</span>
                     </div>
                     <div className="text-white font-bold text-right">
                       Coin B: <span className="text-emerald-300">{item.coinB}</span> · Prix B:{' '}
-                      <span>{item.priceB > 0 ? `$${formatCoinPrice(item.priceB)}` : '—'}</span>
+                      <span>{item.priceB > 0 ? `$${formatPrice6(item.priceB)}` : '—'}</span>
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-purple-500/20 font-mono-num">
-                    <span className="text-purple-200">
-                      Montant: <strong className="text-white">{item.amountUsdt.toFixed(2)} USDT</strong>
+                  <div className="flex items-center justify-between gap-2 text-[10px] font-mono-num text-purple-200">
+                    <span>
+                      Qté: <strong className="text-white">{formatQty8(item.qty)}</strong>
                     </span>
+                    <span>
+                      Montant: <strong className="text-white">{item.amountUsdt.toFixed(4)} USDT</strong>
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-purple-500/20 font-mono-num">
                     {isRetour ? (
-                      <span className={`font-black ${isProfit ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {isProfit ? '+' : ''}
-                        {item.pnlUsd.toFixed(3)} $ ({isProfit ? '+' : ''}
-                        {item.pnlPct.toFixed(2)}%)
-                      </span>
+                      <>
+                        <span
+                          className={`font-black ${
+                            isGained
+                              ? 'text-emerald-400'
+                              : isLost
+                              ? 'text-rose-400'
+                              : 'text-amber-300'
+                          }`}
+                        >
+                          {item.resultLabel || (isGained ? 'Nahazo USDT Nitombo' : 'Nahazo USDT Nihena')}
+                        </span>
+                        <span className={`font-black ${item.pnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {item.pnlUsd >= 0 ? '+' : ''}
+                          {item.pnlUsd.toFixed(4)} $ ({item.pnlPct >= 0 ? '+' : ''}
+                          {item.pnlPct.toFixed(2)}%)
+                        </span>
+                      </>
                     ) : (
-                      <span className="text-purple-300 flex items-center gap-1">
-                        <TrendingDown className="w-3 h-3 text-purple-400" />
+                      <span className="text-purple-200 flex items-center gap-1">
+                        {item.step === 'ALLER_BUY_A' ? (
+                          <TrendingUp className="w-3 h-3 text-emerald-400 shrink-0" />
+                        ) : (
+                          <TrendingDown className="w-3 h-3 text-purple-300 shrink-0" />
+                        )}
                         <span>{item.note}</span>
                       </span>
                     )}
