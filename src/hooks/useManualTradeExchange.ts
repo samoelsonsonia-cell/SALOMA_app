@@ -545,7 +545,7 @@ export function useManualTradeExchange(params: {
     setStatusMessage(null);
 
     if (cyclePhase !== 'USDT') {
-      const msg = 'Terminez d’abord A to USDT avant de faire un nouvel achat.';
+      const msg = 'Terminez d’abord AB to USDT avant de faire un nouvel achat.';
       setActionError(msg);
       onNotify?.(msg);
       return;
@@ -816,7 +816,7 @@ export function useManualTradeExchange(params: {
     }
   }, [sessionToken, submittingAction, cyclePhase, holding, coinA, coinB, loadMarketData, onNotify]);
 
-  // 3) A to USDT (vend position ouverte Coin A ou Coin B vers USDT, avec "Nahazo USDT Nitombo" / "Nihena")
+  // 3) AB to USDT (vend position ouverte Coin A ou Coin B vers USDT, avec "Nahazo USDT Nitombo" / "Nihena")
   const executeAbToUsdt = useCallback(
     async (reason: 'MANUAL_RETOUR' | 'STOP_LOSS' = 'MANUAL_RETOUR') => {
       if (!sessionToken) return;
@@ -943,7 +943,7 @@ export function useManualTradeExchange(params: {
             note:
               reason === 'STOP_LOSS'
                 ? `STOP LOSS -2% AUTO · ${resultLabel} (${usdtReceived.toFixed(4)} / ${usdtSpent.toFixed(2)} USDT)`
-                : `${holding.symbol} to USDT · ${resultLabel} (${usdtReceived.toFixed(4)} / ${usdtSpent.toFixed(2)} USDT)`
+                : `AB to USDT (${holding.symbol} → USDT) · ${resultLabel} (${usdtReceived.toFixed(4)} / ${usdtSpent.toFixed(2)} USDT)`
           },
           ...prev
         ]);
@@ -951,12 +951,12 @@ export function useManualTradeExchange(params: {
         const msg =
           reason === 'STOP_LOSS'
             ? `STOP LOSS -2% ACTIVE : ${holding.symbol} → USDT (${resultLabel})`
-            : `✓ ${holding.symbol} to USDT : ${resultLabel} (${usdtReceived.toFixed(4)} USDT)`;
+            : `✓ AB to USDT (${holding.symbol} → USDT) : ${resultLabel} (${usdtReceived.toFixed(4)} USDT)`;
         setStatusMessage(msg);
         onNotify?.(msg);
         void loadMarketData();
       } catch (err) {
-        const msg = err instanceof Error ? err.message : `Erreur ${holding.symbol} to USDT`;
+        const msg = err instanceof Error ? err.message : `Erreur AB to USDT (${holding.symbol})`;
         setActionError(msg);
         onNotify?.(msg);
       } finally {

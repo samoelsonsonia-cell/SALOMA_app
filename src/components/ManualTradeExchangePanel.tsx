@@ -231,10 +231,13 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
     priceB > 0
       ? (holding ? liveHoldingMetrics?.estimatedValueUsdt || holding.currentAmountUsdt : investUsdt) / priceB
       : 0;
+  const activeAbPctAnkehitriny = cyclePhase === 'HOLDING_B' ? pctAnkehitrinyB : pctAnkehitrinyA;
+  const activeAbBuyPressure = cyclePhase === 'HOLDING_B' ? buyPressureB : buyPressureA;
+  const activeAbSellPressure = cyclePhase === 'HOLDING_B' ? sellPressureB : sellPressureA;
 
   // Bouton BUY clickable tant que le cycle est en USDT (validation claire au clic si < 1$)
   const buyDisabled = cyclePhase !== 'USDT' || Boolean(stopLossTriggeredAt) || Boolean(submittingAction);
-  const aToUsdtDisabled = cyclePhase === 'USDT' || Boolean(submittingAction);
+  const abToUsdtDisabled = cyclePhase === 'USDT' || Boolean(submittingAction);
   const exchangeABDisabled = cyclePhase !== 'HOLDING_A' || Boolean(stopLossTriggeredAt) || Boolean(submittingAction);
 
   const renderCompactPairSelector = (
@@ -531,8 +534,8 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
               {cyclePhase === 'USDT'
                 ? 'En USDT (Prêt BUY Coin A)'
                 : cyclePhase === 'HOLDING_A'
-                ? `En ${holding?.coinA || coinA} — Prêt A to USDT ou Échange A to B`
-                : `En ${holding?.coinB || coinB} — Retour A to USDT requis`}
+                ? `En ${holding?.coinA || coinA} — Prêt AB to USDT ou Échange A to B`
+                : `En ${holding?.coinB || coinB} — Retour AB to USDT requis`}
             </strong>
           </span>
           {holding && (
@@ -663,7 +666,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
       </div>
 
       {/* 5. MIDDLE - 3 COLONNES GAUCHE -> DROITE DANS UN SEUL CADRE AU CENTRE :
-          [BUY Coin A] | [A to USDT] | [Échange A to B] */}
+          [BUY Coin A] | [AB to USDT] | [Échange A to B] */}
       <div
         ref={tradeFrameRef}
         className="p-3.5 rounded-2xl bg-[#1D1240] border-2 border-emerald-400/60 shadow-[0_0_20px_rgba(16,185,129,0.18)] space-y-3"
@@ -768,7 +771,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
             </button>
           </div>
 
-          {/* COLONNE 2 (MILIEU) : A to USDT */}
+          {/* COLONNE 2 (MILIEU) : AB to USDT (vend Coin A ou Coin B détenu vers USDT) */}
           <div className="space-y-1.5">
             <div className="p-2 rounded-xl bg-[#150D2E] border border-purple-500/35 space-y-1">
               <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
@@ -776,15 +779,21 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                 <span className="font-black text-amber-300">{estUsdtValueA.toFixed(4)}$</span>
               </div>
               <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
-                <span className="text-purple-300 truncate">Base</span>
-                <span className="font-bold text-purple-100">USDT 1$ (0%)</span>
+                <span className="text-purple-300 truncate">Vendre</span>
+                <span className="font-bold text-purple-100 truncate">
+                  {cyclePhase === 'HOLDING_B'
+                    ? `${holding?.coinB || coinB} → USDT`
+                    : cyclePhase === 'HOLDING_A'
+                    ? `${holding?.coinA || coinA} → USDT`
+                    : 'A / B → USDT'}
+                </span>
               </div>
-              {renderAnkehitrinyRow(pctAnkehitrinyA)}
-              <PressureBar buyPct={buyPressureA} sellPct={sellPressureA} />
+              {renderAnkehitrinyRow(activeAbPctAnkehitriny)}
+              <PressureBar buyPct={activeAbBuyPressure} sellPct={activeAbSellPressure} />
             </div>
             <button
               type="button"
-              disabled={aToUsdtDisabled}
+              disabled={abToUsdtDisabled}
               onClick={() => void executeAbToUsdt('MANUAL_RETOUR')}
               className="w-full min-h-[54px] py-2 px-1 rounded-xl bg-gradient-to-br from-amber-500 to-orange-500 text-slate-950 font-black text-[11px] shadow flex flex-col items-center justify-center gap-0.5 active:scale-95 transition disabled:opacity-35 disabled:cursor-not-allowed"
             >
@@ -792,7 +801,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
               <span className="leading-tight text-center">
                 {submittingAction === 'AB_TO_USDT' || submittingAction === 'STOP_LOSS'
                   ? 'VENTE...'
-                  : 'A to USDT'}
+                  : 'AB to USDT'}
               </span>
             </button>
           </div>
@@ -970,7 +979,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                       {isSl
                         ? 'STOP LOSS -2%'
                         : item.step === 'RETOUR_USDT'
-                        ? 'A TO USDT'
+                        ? 'AB TO USDT'
                         : item.step === 'ALLER_A_TO_B'
                         ? 'ÉCHANGE A TO B'
                         : `BUY ${item.coinA}`}
