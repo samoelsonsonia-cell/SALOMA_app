@@ -1945,6 +1945,7 @@ export default function App() {
   const [spotOrderUnit, setSpotOrderUnit] = useState<'USDT' | 'CRYPTO'>('USDT');
   const [spotAmountInput, setSpotAmountInput] = useState<string>('1');
   const [selectedSpotPercent, setSelectedSpotPercent] = useState<number | 'MAX' | null>(null);
+  const [spotInvestPct, setSpotInvestPct] = useState<number>(10);
   const [spotUnavailableNotice, setSpotUnavailableNotice] = useState<string | null>(null);
   const [tradeSubmitting, setTradeSubmitting] = useState<boolean>(false);
   const [autoBuyEnabled, setAutoBuyEnabled] = useState<boolean>(false);
@@ -1953,6 +1954,10 @@ export default function App() {
 
   const clientUsdtBalance = Number(coinsJson['USDT'] || 0);
   const clientSelectedCryptoBalance = Number(coinsJson[selectedCoin.symbol.toUpperCase()] || 0);
+  const spotTotalBalanceUsdt =
+    bybitSpotWallet.hasKey && bybitSpotWallet.connected
+      ? Number(bybitSpotWallet.usdtBalance || 0)
+      : clientUsdtBalance;
 
   // --- AUTO STRATEGIE (BOT 1: Spot Grid Bot, BOT 2: ROBOT ÉCHANGE, BOT 3) ---
   const [selectedBotType, setSelectedBotType] = useState<'SPOT_GRID' | 'BOT_ECHANGE' | 'BOT_3'>('SPOT_GRID');
@@ -2281,6 +2286,22 @@ export default function App() {
     }
   }, [isManualSpotView, sessionToken, bybitSpotPairs.length, refreshBybitSpotData]);
 
+  const spotLivePair = useMemo(
+    () =>
+      bybitSpotPairs.find(
+        p => p.symbol.toUpperCase() === selectedCoin.symbol.toUpperCase()
+      ) || null,
+    [bybitSpotPairs, selectedCoin.symbol]
+  );
+
+  const spotRealPrice =
+    spotLivePair && spotLivePair.price > 0 ? spotLivePair.price : selectedCoin.price;
+
+  const spotRealPriceText = useMemo(() => {
+    if (!Number.isFinite(spotRealPrice) || spotRealPrice <= 0) return '0.0000';
+    return spotRealPrice < 0.01 ? spotRealPrice.toFixed(8) : spotRealPrice.toFixed(4);
+  }, [spotRealPrice]);
+
   const spotNumericInput = useMemo(
     () => parseDecimalValue(spotAmountInput),
     [spotAmountInput, parseDecimalValue]
@@ -2288,25 +2309,60 @@ export default function App() {
 
   const spotOrderUsdtEquiv = useMemo(() => {
     if (spotOrderUnit === 'USDT') return spotNumericInput;
-    return spotNumericInput * (selectedCoin.price || 0);
-  }, [spotOrderUnit, spotNumericInput, selectedCoin.price]);
+    return spotNumericInput * (spotRealPrice || 0);
+  }, [spotOrderUnit, spotNumericInput, spotRealPrice]);
 
   const spotOrderCryptoEquiv = useMemo(() => {
     if (spotOrderUnit === 'CRYPTO') return spotNumericInput;
-    const p = selectedCoin.price || 1;
+    const p = spotRealPrice || 1;
     return p > 0 ? spotNumericInput / p : 0;
-  }, [spotOrderUnit, spotNumericInput, selectedCoin.price]);
+  }, [spotOrderUnit, spotNumericInput, spotRealPrice]);
+
+  const spotDisplayedMontantUsdt = useMemo(() => {
+    if (selectedSpotPercent !== null) {
+      const pct =
+        selectedSpotPercent === 'MAX'
+          ? 100
+          : Math.max(0, Math.min(100, selectedSpotPercent));
+      return Number(((spotTotalBalanceUsdt * pct) / 100).toFixed(4));
+    }
+    return spotOrderUsdtEquiv;
+  }, [selectedSpotPercent, spotTotalBalanceUsdt, spotOrderUsdtEquiv]);
+
+  useEffect(() => {
+    if (!isManualSpotView || selectedSpotPercent === null) return;
+    const pct =
+      selectedSpotPercent === 'MAX'
+        ? 100
+        : Math.max(0, Math.min(100, selectedSpotPercent));
+    const usdtVal = (spotTotalBalanceUsdt * pct) / 100;
+    if (spotOrderUnit === 'USDT') {
+      const nextStr = usdtVal > 0 ? usdtVal.toFixed(2) : '0.00';
+      setSpotAmountInput(prev => (prev === nextStr ? prev : nextStr));
+    } else if (spotRealPrice > 0) {
+      const coinVal = usdtVal / spotRealPrice;
+      const nextStr = coinVal > 0 ? String(Number(coinVal.toFixed(6))) : '0';
+      setSpotAmountInput(prev => (prev === nextStr ? prev : nextStr));
+    }
+  }, [
+    isManualSpotView,
+    selectedSpotPercent,
+    spotTotalBalanceUsdt,
+    spotOrderUnit,
+    spotRealPrice
+  ]);
 
   const applySpotPercent = (pctValue: number | 'MAX') => {
     const pct = pctValue === 'MAX' ? 100 : Math.max(0, Math.min(100, pctValue));
     setSelectedSpotPercent(pctValue);
-    const feeRate = (salomaFees.tradeFeePct || 0.1) / 100;
+    setSpotInvestPct(Math.max(10, Math.min(100, Math.round(pct))));
+    setSpotUnavailableNotice(null);
+    const usdtVal = (spotTotalBalanceUsdt * pct) / 100;
     if (spotOrderUnit === 'USDT') {
-      const val = ((clientUsdtBalance * pct) / 100) / (1 + feeRate);
-      setSpotAmountInput(val > 0 ? String(Number(val.toFixed(4))) : '0');
+      setSpotAmountInput(usdtVal > 0 ? usdtVal.toFixed(2) : '0.00');
     } else {
-      const val = (clientSelectedCryptoBalance * pct) / 100;
-      setSpotAmountInput(val > 0 ? String(Number(val.toFixed(6))) : '0');
+      const coinVal = spotRealPrice > 0 ? usdtVal / spotRealPrice : 0;
+      setSpotAmountInput(coinVal > 0 ? String(Number(coinVal.toFixed(6))) : '0');
     }
   };
 
@@ -6653,9 +6709,9 @@ export default function App() {
                           </div>
 
                           <div className="grid grid-cols-5 gap-1">
-                            {([25, 50, 75, 100, 'MAX'] as const).map(p => (
+                            {([10, 25, 50, 75, 100] as const).map(p => (
                               <button
-                                key={String(p)}
+                                key={p}
                                 type="button"
                                 onClick={() => applySpotPercent(p)}
                                 className={`py-1 rounded-lg text-[10px] font-mono font-black border transition ${
@@ -6664,9 +6720,36 @@ export default function App() {
                                     : 'bg-[#150D2E] border-purple-500/30 text-purple-200'
                                 }`}
                               >
-                                {p === 'MAX' ? 'MAX' : `${p}%`}
+                                {p}%
                               </button>
                             ))}
+                          </div>
+
+                          <div className="space-y-1.5 pt-0.5">
+                            <div className="flex items-center gap-2 px-0.5">
+                              <input
+                                type="range"
+                                min={10}
+                                max={100}
+                                step={1}
+                                value={spotInvestPct}
+                                onChange={e => applySpotPercent(Number(e.target.value))}
+                                aria-label="Pourcentage d'investissement Spot"
+                                className="flex-1 accent-emerald-400 cursor-pointer"
+                              />
+                              <span className="text-[11px] font-mono font-black text-emerald-300 w-10 text-right shrink-0">
+                                {spotInvestPct}%
+                              </span>
+                            </div>
+
+                            <div className="p-2.5 rounded-xl bg-[#150D2E] border border-emerald-500/50 space-y-1">
+                              <div className="text-base font-mono font-black text-emerald-300 leading-tight">
+                                Montant: {spotDisplayedMontantUsdt.toFixed(2)} USDT
+                              </div>
+                              <div className="text-[10px] font-mono text-purple-200 leading-snug">
+                                Tu vas investir: {spotDisplayedMontantUsdt.toFixed(2)} USDT sur {selectedCoin.symbol}/USDT à {spotRealPriceText} USDT
+                              </div>
+                            </div>
                           </div>
 
                           {(() => {
