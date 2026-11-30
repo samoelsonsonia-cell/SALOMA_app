@@ -112,6 +112,16 @@ interface PersistedManualExchangeState {
   history: ManualExchangeHistoryEntry[];
 }
 
+function roundPriceSmart(price: number): number {
+  if (!Number.isFinite(price) || price <= 0) return 0;
+  return price < 0.01 ? Number(price.toFixed(8)) : Number(price.toFixed(6));
+}
+
+function formatPriceSmart(price: number): string {
+  if (!Number.isFinite(price) || price <= 0) return '0.000000';
+  return price < 0.01 ? price.toFixed(8) : price.toFixed(6);
+}
+
 function formatDateTimeFr(ts: number): { dateStr: string; timeStr: string } {
   const d = new Date(ts);
   return {
@@ -524,7 +534,7 @@ export function useManualTradeExchange(params: {
       estimatedValueUsdt,
       totalPnlUsd,
       totalPnlPct,
-      stopLossPrice: Number((entryPrice * 0.98).toFixed(6))
+      stopLossPrice: roundPriceSmart(entryPrice * 0.98)
     };
   }, [cyclePhase, holding, coinASnapshot, coinBSnapshot, liveTickA, liveTickB, pairs]);
 
@@ -616,7 +626,7 @@ export function useManualTradeExchange(params: {
 
       const now = Date.now();
       const { dateStr, timeStr } = formatDateTimeFr(now);
-      const exactPriceA = Number((res.entryPrice || liveTickA?.bestAsk || coinASnapshot?.price || 0).toFixed(6));
+      const exactPriceA = roundPriceSmart(res.entryPrice || liveTickA?.bestAsk || coinASnapshot?.price || 0);
       const exactQty8 = Number(
         (res.qty > 0 ? res.qty : exactPriceA > 0 ? res.amountUsdt / exactPriceA : 0).toFixed(8)
       );
@@ -646,19 +656,19 @@ export function useManualTradeExchange(params: {
           coinA: res.coinA,
           coinB,
           priceA: exactPriceA,
-          priceB: Number((liveTickB?.price || coinBSnapshot?.price || 0).toFixed(6)),
+          priceB: roundPriceSmart(liveTickB?.price || coinBSnapshot?.price || 0),
           qty: exactQty8,
           amountUsdt: res.amountUsdt,
           usdtSpent: res.amountUsdt,
           pnlUsd: 0,
           pnlAr: 0,
           pnlPct: 0,
-          note: `BUY ${res.coinA} : ${exactQty8.toFixed(8)} ${res.coinA} @ $${exactPriceA.toFixed(6)} (${res.amountUsdt.toFixed(2)} USDT)`
+          note: `BUY ${res.coinA} : ${exactQty8.toFixed(8)} ${res.coinA} @ $${formatPriceSmart(exactPriceA)} (${res.amountUsdt.toFixed(2)} USDT)`
         },
         ...prev
       ]);
 
-      const msg = `✓ BUY ${res.coinA} enregistré : ${exactQty8.toFixed(8)} ${res.coinA} @ $${exactPriceA.toFixed(6)} (${res.amountUsdt.toFixed(2)} USDT)`;
+      const msg = `✓ BUY ${res.coinA} enregistré : ${exactQty8.toFixed(8)} ${res.coinA} @ $${formatPriceSmart(exactPriceA)} (${res.amountUsdt.toFixed(2)} USDT)`;
       setStatusMessage(msg);
       onNotify?.(msg);
       void loadMarketData();
@@ -753,15 +763,17 @@ export function useManualTradeExchange(params: {
 
       const now = Date.now();
       const { dateStr, timeStr } = formatDateTimeFr(now);
-      const exactQtyB8 = Number((res.qtyB || 0).toFixed(8));
-      const exactPriceA6 = Number((res.sellPriceA || holding.entryPriceA).toFixed(6));
-      const exactPriceB6 = Number((res.entryPriceB || 0).toFixed(6));
+      const exactPriceA = roundPriceSmart(res.sellPriceA || holding.entryPriceA);
+      const exactPriceB = roundPriceSmart(res.entryPriceB || 0);
+      const exactQtyB8 = Number(
+        (res.qtyB > 0 ? res.qtyB : exactPriceB > 0 ? res.amountUsdt / exactPriceB : 0).toFixed(8)
+      );
 
       setHolding({
         ...holding,
         symbol: res.coinB,
         coinB: res.coinB,
-        entryPriceB: exactPriceB6,
+        entryPriceB: exactPriceB,
         qty: exactQtyB8,
         currentAmountUsdt: res.amountUsdt
       });
@@ -778,8 +790,8 @@ export function useManualTradeExchange(params: {
           step: 'ALLER_A_TO_B',
           coinA: res.coinA,
           coinB: res.coinB,
-          priceA: exactPriceA6,
-          priceB: exactPriceB6,
+          priceA: exactPriceA,
+          priceB: exactPriceB,
           qty: exactQtyB8,
           amountUsdt: res.amountUsdt,
           usdtSpent: holding.initialAmountUsdt,
@@ -864,11 +876,11 @@ export function useManualTradeExchange(params: {
 
         const now = Date.now();
         const { dateStr, timeStr } = formatDateTimeFr(now);
-        const priceAVal = Number(
-          (holding.symbol === holding.coinA ? res.exitPrice : holding.entryPriceA).toFixed(6)
+        const priceAVal = roundPriceSmart(
+          holding.symbol === holding.coinA ? res.exitPrice : holding.entryPriceA
         );
-        const priceBVal = Number(
-          (holding.symbol === holding.coinB ? res.exitPrice : holding.entryPriceB || 0).toFixed(6)
+        const priceBVal = roundPriceSmart(
+          holding.symbol === holding.coinB ? res.exitPrice : holding.entryPriceB || 0
         );
 
         const usdtSpent = holding.initialAmountUsdt;

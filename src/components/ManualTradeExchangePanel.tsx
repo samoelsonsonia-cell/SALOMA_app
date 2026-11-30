@@ -29,7 +29,7 @@ interface ManualTradeExchangePanelProps {
 
 function formatPrice6(price: number): string {
   if (!Number.isFinite(price) || price <= 0) return '0.000000';
-  if (price < 0.0001) return price.toFixed(8);
+  if (price < 0.01) return price.toFixed(8);
   return price.toFixed(6);
 }
 
@@ -400,7 +400,9 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                     style={{ width: `${b.depthPct}%` }}
                   />
                   <span className="text-emerald-300 font-bold z-10">${formatPrice6(b.price)}</span>
-                  <span className="text-purple-100 z-10">{b.qty.toFixed(2)}</span>
+                  <span className="text-purple-100 z-10">
+                    {b.qty < 1 ? b.qty.toFixed(6) : b.qty.toFixed(2)}
+                  </span>
                 </div>
               ))}
             </div>
@@ -416,7 +418,9 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                     style={{ width: `${a.depthPct}%` }}
                   />
                   <span className="text-rose-300 font-bold z-10">${formatPrice6(a.price)}</span>
-                  <span className="text-purple-100 z-10">{a.qty.toFixed(2)}</span>
+                  <span className="text-purple-100 z-10">
+                    {a.qty < 1 ? a.qty.toFixed(6) : a.qty.toFixed(2)}
+                  </span>
                 </div>
               ))}
             </div>
@@ -803,7 +807,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
               <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
                 <span className="text-purple-300 truncate">Qté est.</span>
                 <span className="font-bold text-emerald-300 truncate">
-                  {estCoinBQtyFromA > 0 ? estCoinBQtyFromA.toFixed(4) : '0.0000'}
+                  {formatQty8(estCoinBQtyFromA)}
                 </span>
               </div>
               {renderAnkehitrinyRow(pctAnkehitrinyB)}
