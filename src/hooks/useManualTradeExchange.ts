@@ -206,6 +206,8 @@ export function useManualTradeExchange(params: {
   const [cyclePhase, setCyclePhase] = useState<ManualExchangeCyclePhase>(initial.cyclePhase);
   const [holding, setHolding] = useState<ManualExchangeHolding | null>(initial.holding);
   const [heldAssetBalance, setHeldAssetBalance] = useState<number | null>(null);
+  const [coinABalance, setCoinABalance] = useState<number>(0);
+  const [coinBBalance, setCoinBBalance] = useState<number>(0);
 
   const [exchangeCount, setExchangeCount] = useState<number>(initial.exchangeCount);
   const [totalProfitUsd, setTotalProfitUsd] = useState<number>(initial.totalProfitUsd);
@@ -339,6 +341,8 @@ export function useManualTradeExchange(params: {
           error: string | null;
         };
         heldAssetBalance: number | null;
+        coinABalance?: number;
+        coinBBalance?: number;
         coinA: ManualExchangeCoinSnapshot;
         coinB: ManualExchangeCoinSnapshot;
       }>(`/api/manual-exchange/market-data?${qs.toString()}`, {
@@ -357,6 +361,12 @@ export function useManualTradeExchange(params: {
       }
       if (typeof res?.heldAssetBalance === 'number') {
         setHeldAssetBalance(res.heldAssetBalance);
+      }
+      if (typeof res?.coinABalance === 'number') {
+        setCoinABalance(res.coinABalance);
+      }
+      if (typeof res?.coinBBalance === 'number') {
+        setCoinBBalance(res.coinBBalance);
       }
       if (res?.coinA) setCoinASnapshot(res.coinA);
       if (res?.coinB) setCoinBSnapshot(res.coinB);
@@ -537,6 +547,37 @@ export function useManualTradeExchange(params: {
       stopLossPrice: roundPriceSmart(entryPrice * 0.98)
     };
   }, [cyclePhase, holding, coinASnapshot, coinBSnapshot, liveTickA, liveTickB, pairs]);
+
+  const detectedRealHeld = useMemo(() => {
+    if (holding) return null;
+    const priceAVal =
+      liveTickA?.bestBid || coinASnapshot?.orderbook?.bestBid || liveTickA?.price || coinASnapshot?.price || 0;
+    const priceBVal =
+      liveTickB?.bestBid || coinBSnapshot?.orderbook?.bestBid || liveTickB?.price || coinBSnapshot?.price || 0;
+    const valA = coinABalance > 0 && priceAVal > 0 ? coinABalance * priceAVal : 0;
+    const valB = coinBBalance > 0 && priceBVal > 0 ? coinBBalance * priceBVal : 0;
+
+    // Priorité à Coin B (Cycle Retour B -> USDT) puis Coin A (Cycle Aller A -> USDT) si solde réel détenu sur Bybit
+    if (coinBBalance > 0 && (valB >= 0.5 || valB >= valA)) {
+      return {
+        symbol: coinB,
+        qty: coinBBalance,
+        price: priceBVal,
+        estUsdt: Number(valB.toFixed(6)),
+        leg: 'B' as const
+      };
+    }
+    if (coinABalance > 0 && valA > 0) {
+      return {
+        symbol: coinA,
+        qty: coinABalance,
+        price: priceAVal,
+        estUsdt: Number(valA.toFixed(6)),
+        leg: 'A' as const
+      };
+    }
+    return null;
+  }, [holding, coinA, coinB, coinABalance, coinBBalance, liveTickA, liveTickB, coinASnapshot, coinBSnapshot]);
 
   // 1) BUY Coin A (enregistre TOUJOURS dans Historique avec 8 décimales quantité & 6 décimales prix)
   const executeBuyCoinA = useCallback(async () => {
@@ -816,13 +857,36 @@ export function useManualTradeExchange(params: {
     }
   }, [sessionToken, submittingAction, cyclePhase, holding, coinA, coinB, loadMarketData, onNotify]);
 
-  // 3) AB to USDT (vend position ouverte Coin A ou Coin B vers USDT, avec "Nahazo USDT Nitombo" / "Nihena")
+  // 3) AB to USDT (vend la coin actuellement détenue Coin A OU Coin B vers USDT, avec "Nahazo USDT Nitombo" / "Nihena")
   const executeAbToUsdt = useCallback(
     async (reason: 'MANUAL_RETOUR' | 'STOP_LOSS' = 'MANUAL_RETOUR') => {
       if (!sessionToken) return;
-      if (cyclePhase === 'USDT' || !holding) {
+
+      const sellTarget = holding
+        ? {
+            symbol: holding.symbol,
+            qty: heldAssetBalance && heldAssetBalance > 0 ? Math.min(holding.qty, heldAssetBalance) : holding.qty,
+            initialAmountUsdt: holding.initialAmountUsdt,
+            coinA: holding.coinA,
+            coinB: holding.coinB,
+            entryPriceA: holding.entryPriceA,
+            entryPriceB: holding.entryPriceB
+          }
+        : detectedRealHeld
+        ? {
+            symbol: detectedRealHeld.symbol,
+            qty: detectedRealHeld.qty,
+            initialAmountUsdt: detectedRealHeld.estUsdt > 0 ? detectedRealHeld.estUsdt : 1,
+            coinA,
+            coinB,
+            entryPriceA: detectedRealHeld.leg === 'A' ? detectedRealHeld.price : 0,
+            entryPriceB: detectedRealHeld.leg === 'B' ? detectedRealHeld.price : null
+          }
+        : null;
+
+      if (!sellTarget || sellTarget.qty <= 0) {
         if (reason !== 'STOP_LOSS') {
-          const msg = 'Aucune position ouverte à vendre en USDT.';
+          const msg = `Aucune position ouverte (${coinA} ou ${coinB}) à vendre en USDT.`;
           setActionError(msg);
           onNotify?.(msg);
         }
@@ -840,6 +904,7 @@ export function useManualTradeExchange(params: {
         const res = await apiRequest<{
           ok: boolean;
           soldSymbol: string;
+          soldQty?: number;
           exitPrice: number;
           proceedsUsdt: number;
           pnlUsd: number;
@@ -854,11 +919,11 @@ export function useManualTradeExchange(params: {
           token: sessionToken,
           timeoutMs: 14000,
           body: {
-            heldSymbol: holding.symbol,
-            qty: holding.qty,
-            initialAmountUsdt: holding.initialAmountUsdt,
-            coinA: holding.coinA,
-            coinB: holding.coinB,
+            heldSymbol: sellTarget.symbol,
+            qty: sellTarget.qty,
+            initialAmountUsdt: sellTarget.initialAmountUsdt,
+            coinA: sellTarget.coinA,
+            coinB: sellTarget.coinB,
             reason,
             executionMode: 'SPOT_ONLY',
             category: 'spot',
@@ -868,7 +933,7 @@ export function useManualTradeExchange(params: {
         });
 
         if (!res?.ok) {
-          const msg = res?.error || `Échec vente ${holding.symbol} → USDT`;
+          const msg = res?.error || `Échec vente ${sellTarget.symbol} → USDT`;
           setActionError(msg);
           onNotify?.(msg);
           return;
@@ -876,14 +941,16 @@ export function useManualTradeExchange(params: {
 
         const now = Date.now();
         const { dateStr, timeStr } = formatDateTimeFr(now);
+        const actualSoldSymbol = res.soldSymbol || sellTarget.symbol;
+        const actualSoldQty = Number((res.soldQty && res.soldQty > 0 ? res.soldQty : sellTarget.qty).toFixed(8));
         const priceAVal = roundPriceSmart(
-          holding.symbol === holding.coinA ? res.exitPrice : holding.entryPriceA
+          actualSoldSymbol === sellTarget.coinA ? res.exitPrice : sellTarget.entryPriceA
         );
         const priceBVal = roundPriceSmart(
-          holding.symbol === holding.coinB ? res.exitPrice : holding.entryPriceB || 0
+          actualSoldSymbol === sellTarget.coinB ? res.exitPrice : sellTarget.entryPriceB || 0
         );
 
-        const usdtSpent = holding.initialAmountUsdt;
+        const usdtSpent = sellTarget.initialAmountUsdt;
         const usdtReceived = Number((res.proceedsUsdt || 0).toFixed(6));
         const resultLabel: ManualExchangeHistoryEntry['resultLabel'] =
           usdtReceived > usdtSpent
@@ -914,6 +981,7 @@ export function useManualTradeExchange(params: {
         setBybitCapitalAr(res.capitalAr);
         setCyclePhase('USDT');
         setHolding(null);
+        setHeldAssetBalance(null);
 
         if (reason === 'STOP_LOSS') {
           setStopLossTriggeredAt(now);
@@ -928,11 +996,11 @@ export function useManualTradeExchange(params: {
             dateStr,
             timeStr,
             step: reason === 'STOP_LOSS' ? 'STOP_LOSS' : 'RETOUR_USDT',
-            coinA: holding.coinA,
-            coinB: holding.coinB,
+            coinA: sellTarget.coinA,
+            coinB: sellTarget.coinB,
             priceA: priceAVal,
             priceB: priceBVal,
-            qty: Number(holding.qty.toFixed(8)),
+            qty: actualSoldQty,
             amountUsdt: usdtReceived,
             usdtSpent,
             usdtReceived,
@@ -942,21 +1010,21 @@ export function useManualTradeExchange(params: {
             pnlPct: res.pnlPct,
             note:
               reason === 'STOP_LOSS'
-                ? `STOP LOSS -2% AUTO · ${resultLabel} (${usdtReceived.toFixed(4)} / ${usdtSpent.toFixed(2)} USDT)`
-                : `AB to USDT (${holding.symbol} → USDT) · ${resultLabel} (${usdtReceived.toFixed(4)} / ${usdtSpent.toFixed(2)} USDT)`
+                ? `STOP LOSS -2% AUTO (${actualSoldSymbol} → USDT) · ${resultLabel} (${usdtReceived.toFixed(4)} / ${usdtSpent.toFixed(2)} USDT)`
+                : `AB to USDT (${actualSoldSymbol} → USDT) · ${resultLabel} (${usdtReceived.toFixed(4)} / ${usdtSpent.toFixed(2)} USDT)`
           },
           ...prev
         ]);
 
         const msg =
           reason === 'STOP_LOSS'
-            ? `STOP LOSS -2% ACTIVE : ${holding.symbol} → USDT (${resultLabel})`
-            : `✓ AB to USDT (${holding.symbol} → USDT) : ${resultLabel} (${usdtReceived.toFixed(4)} USDT)`;
+            ? `STOP LOSS -2% ACTIVE : ${actualSoldSymbol} → USDT (${resultLabel})`
+            : `✓ AB to USDT (${actualSoldSymbol} → USDT) : ${resultLabel} (${usdtReceived.toFixed(4)} USDT)`;
         setStatusMessage(msg);
         onNotify?.(msg);
         void loadMarketData();
       } catch (err) {
-        const msg = err instanceof Error ? err.message : `Erreur AB to USDT (${holding.symbol})`;
+        const msg = err instanceof Error ? err.message : `Erreur AB to USDT (${sellTarget.symbol})`;
         setActionError(msg);
         onNotify?.(msg);
       } finally {
@@ -964,7 +1032,17 @@ export function useManualTradeExchange(params: {
         if (reason === 'STOP_LOSS') slGuardBusyRef.current = false;
       }
     },
-    [sessionToken, holding, cyclePhase, submittingAction, loadMarketData, onNotify]
+    [
+      sessionToken,
+      holding,
+      heldAssetBalance,
+      detectedRealHeld,
+      coinA,
+      coinB,
+      submittingAction,
+      loadMarketData,
+      onNotify
+    ]
   );
 
   // Stop Loss automatique -2%
@@ -1008,6 +1086,9 @@ export function useManualTradeExchange(params: {
     cyclePhase,
     holding,
     heldAssetBalance,
+    coinABalance,
+    coinBBalance,
+    detectedRealHeld,
     liveHoldingMetrics,
     coinASnapshot,
     coinBSnapshot,

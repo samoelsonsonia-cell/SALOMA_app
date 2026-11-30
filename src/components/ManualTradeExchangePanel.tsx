@@ -155,6 +155,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
     cyclePhase,
     holding,
     heldAssetBalance,
+    detectedRealHeld,
     liveHoldingMetrics,
     coinASnapshot,
     coinBSnapshot,
@@ -226,18 +227,22 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
   const estCoinAQty = priceA > 0 ? investUsdt / priceA : 0;
   const estUsdtValueA = holding
     ? liveHoldingMetrics?.estimatedValueUsdt || holding.currentAmountUsdt
+    : detectedRealHeld
+    ? Number((detectedRealHeld.estUsdt * 0.999).toFixed(4))
     : Number((investUsdt * 0.999).toFixed(4));
   const estCoinBQtyFromA =
     priceB > 0
       ? (holding ? liveHoldingMetrics?.estimatedValueUsdt || holding.currentAmountUsdt : investUsdt) / priceB
       : 0;
-  const activeAbPctAnkehitriny = cyclePhase === 'HOLDING_B' ? pctAnkehitrinyB : pctAnkehitrinyA;
-  const activeAbBuyPressure = cyclePhase === 'HOLDING_B' ? buyPressureB : buyPressureA;
-  const activeAbSellPressure = cyclePhase === 'HOLDING_B' ? sellPressureB : sellPressureA;
+  const isHoldingBActive = cyclePhase === 'HOLDING_B' || detectedRealHeld?.leg === 'B';
+  const isHoldingAActive = cyclePhase === 'HOLDING_A' || detectedRealHeld?.leg === 'A';
+  const activeAbPctAnkehitriny = isHoldingBActive ? pctAnkehitrinyB : pctAnkehitrinyA;
+  const activeAbBuyPressure = isHoldingBActive ? buyPressureB : buyPressureA;
+  const activeAbSellPressure = isHoldingBActive ? sellPressureB : sellPressureA;
 
   // Bouton BUY clickable tant que le cycle est en USDT (validation claire au clic si < 1$)
   const buyDisabled = cyclePhase !== 'USDT' || Boolean(stopLossTriggeredAt) || Boolean(submittingAction);
-  const abToUsdtDisabled = cyclePhase === 'USDT' || Boolean(submittingAction);
+  const abToUsdtDisabled = Boolean(submittingAction) || (!holding && !detectedRealHeld);
   const exchangeABDisabled = cyclePhase !== 'HOLDING_A' || Boolean(stopLossTriggeredAt) || Boolean(submittingAction);
 
   const renderCompactPairSelector = (
@@ -531,16 +536,19 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
           <span className="text-purple-200">
             État :{' '}
             <strong className="text-emerald-300">
-              {cyclePhase === 'USDT'
-                ? 'En USDT (Prêt BUY Coin A)'
-                : cyclePhase === 'HOLDING_A'
-                ? `En ${holding?.coinA || coinA} — Prêt AB to USDT ou Échange A to B`
-                : `En ${holding?.coinB || coinB} — Retour AB to USDT requis`}
+              {cyclePhase === 'HOLDING_A'
+                ? `Cycle Aller : En ${holding?.coinA || coinA} — AB to USDT (${holding?.coinA || coinA} → USDT) ou Échange A to B`
+                : cyclePhase === 'HOLDING_B'
+                ? `Cycle Retour : En ${holding?.coinB || coinB} — AB to USDT (${holding?.coinB || coinB} → USDT)`
+                : detectedRealHeld
+                ? `En ${detectedRealHeld.symbol} (Bybit) — Prêt AB to USDT (${detectedRealHeld.symbol} → USDT)`
+                : 'En USDT (Prêt BUY Coin A)'}
             </strong>
           </span>
-          {holding && (
+          {(holding || detectedRealHeld) && (
             <span className="text-amber-300 font-bold shrink-0">
-              {formatQty8(heldAssetBalance ?? holding.qty)} {holding.symbol}
+              {formatQty8(holding ? (heldAssetBalance ?? holding.qty) : detectedRealHeld!.qty)}{' '}
+              {holding ? holding.symbol : detectedRealHeld!.symbol}
             </span>
           )}
         </div>
@@ -781,9 +789,9 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
               <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
                 <span className="text-purple-300 truncate">Vendre</span>
                 <span className="font-bold text-purple-100 truncate">
-                  {cyclePhase === 'HOLDING_B'
+                  {isHoldingBActive
                     ? `${holding?.coinB || coinB} → USDT`
-                    : cyclePhase === 'HOLDING_A'
+                    : isHoldingAActive
                     ? `${holding?.coinA || coinA} → USDT`
                     : 'A / B → USDT'}
                 </span>

@@ -9947,7 +9947,7 @@ export function createSalomaApiApp() {
         ? String(req.query.interval || '5')
         : '5';
 
-      const [market, instrumentsMap, bal, bookA, bookB, candlesA, candlesB, heldBal] = await Promise.all([
+      const [market, instrumentsMap, bal, bookA, bookB, candlesA, candlesB, heldBal, balA, balB] = await Promise.all([
         fetchAllBybitSpotPairsForExchange(),
         fetchBybitSpotInstrumentsMin1Usdt(),
         resolveBybitSpotBalanceForBotExchange(),
@@ -9955,7 +9955,9 @@ export function createSalomaApiApp() {
         fetchDetailedBybitSpotOrderbook(coinBSym),
         fetchBybitSpotCandlesForExchange(coinASym, 0, interval, 24),
         fetchBybitSpotCandlesForExchange(coinBSym, 0, interval, 24),
-        heldSym ? checkSponsorAssetBalance('bybit', heldSym) : Promise.resolve(null)
+        heldSym ? checkSponsorAssetBalance('bybit', heldSym) : Promise.resolve(null),
+        checkSponsorAssetBalance('bybit', coinASym),
+        checkSponsorAssetBalance('bybit', coinBSym)
       ]);
 
       const buildCoinSnapshot = (
@@ -10012,6 +10014,8 @@ export function createSalomaApiApp() {
           error: bal.error || null
         },
         heldAssetBalance: heldBal?.connected ? heldBal.available : null,
+        coinABalance: balA?.connected ? balA.available : 0,
+        coinBBalance: balB?.connected ? balB.available : 0,
         coinA: buildCoinSnapshot(coinASym, bookA, candlesA),
         coinB: buildCoinSnapshot(coinBSym, bookB, candlesB),
         updatedAt: new Date().toISOString()
@@ -10381,26 +10385,55 @@ export function createSalomaApiApp() {
         return;
       }
 
-      const heldSymbol = String(req.body?.heldSymbol || '').toUpperCase().replace(/\/USDT$/i, '').trim();
-      const qty = Number(req.body?.qty);
+      const requestedHeld = String(req.body?.heldSymbol || '').toUpperCase().replace(/\/USDT$/i, '').trim();
+      const coinASym = String(req.body?.coinA || '').toUpperCase().replace(/\/USDT$/i, '').trim();
+      const coinBSym = String(req.body?.coinB || '').toUpperCase().replace(/\/USDT$/i, '').trim();
+      const requestedQty = Number(req.body?.qty);
       const initialAmountUsdt = Number(req.body?.initialAmountUsdt) || 1;
       const reason = req.body?.reason === 'STOP_LOSS' ? 'STOP_LOSS' : 'MANUAL_RETOUR';
 
-      if (!heldSymbol || !Number.isFinite(qty) || qty <= 0) {
-        res.status(400).json({ ok: false, error: 'Aucune position valide à convertir en USDT.' });
+      // Vérifier le solde réel Bybit sur A, B ou heldSymbol pour vendre automatiquement la coin détenue (A ou B)
+      const [balRequested, balA, balB] = await Promise.all([
+        requestedHeld ? checkSponsorAssetBalance('bybit', requestedHeld) : Promise.resolve(null),
+        coinASym && coinASym !== requestedHeld ? checkSponsorAssetBalance('bybit', coinASym) : Promise.resolve(null),
+        coinBSym && coinBSym !== requestedHeld ? checkSponsorAssetBalance('bybit', coinBSym) : Promise.resolve(null)
+      ]);
+
+      let targetSymbol = requestedHeld;
+      let targetQty = Number.isFinite(requestedQty) && requestedQty > 0 ? requestedQty : 0;
+
+      if (requestedHeld && balRequested?.connected && balRequested.available > 0) {
+        targetSymbol = requestedHeld;
+        targetQty = targetQty > 0 ? Math.min(targetQty, balRequested.available) : balRequested.available;
+      } else if (!requestedHeld || (balRequested?.connected && balRequested.available <= 0)) {
+        // Si la position suivie est vide sur Bybit ou absente, basculer automatiquement sur B (Retour) ou A (Aller) réellement détenu
+        if (balB?.connected && balB.available > 0) {
+          targetSymbol = coinBSym;
+          targetQty = balB.available;
+        } else if (balA?.connected && balA.available > 0) {
+          targetSymbol = coinASym;
+          targetQty = balA.available;
+        }
+      }
+
+      if (!targetSymbol || !Number.isFinite(targetQty) || targetQty <= 0) {
+        res.status(400).json({
+          ok: false,
+          error: `Aucune position valide (${coinASym || 'Coin A'} ou ${coinBSym || 'Coin B'}) à vendre vers USDT.`
+        });
         return;
       }
 
       const [market, instrumentsMap, book] = await Promise.all([
         fetchAllBybitSpotPairsForExchange(),
         fetchBybitSpotInstrumentsMin1Usdt(),
-        fetchDetailedBybitSpotOrderbook(heldSymbol)
+        fetchDetailedBybitSpotOrderbook(targetSymbol)
       ]);
       const allInstruments = bybitSpotAllInstrumentsCache?.map || instrumentsMap;
-      const ticker = market.pairs.find(p => p.symbol === heldSymbol);
-      const rule = allInstruments.get(heldSymbol);
+      const ticker = market.pairs.find(p => p.symbol === targetSymbol);
+      const rule = allInstruments.get(targetSymbol);
 
-      const sellOrder = await executeSingleSponsorSpotOrder('bybit', 'SELL', heldSymbol, qty, {
+      const sellOrder = await executeSingleSponsorSpotOrder('bybit', 'SELL', targetSymbol, targetQty, {
         baseDecimals: rule?.baseDecimals ?? 6,
         quoteDecimals: rule?.quoteDecimals ?? 2,
         clampSellToAvailable: true
@@ -10408,7 +10441,7 @@ export function createSalomaApiApp() {
       if (!sellOrder.ok) {
         const exactErr = sellOrder.rawReason
           ? `Bybit${sellOrder.retCode ? ` [${sellOrder.retCode}]` : ''}: ${sellOrder.rawReason}`
-          : sellOrder.reason || `Échec vente Spot ${heldSymbol}/USDT.`;
+          : sellOrder.reason || `Échec vente Spot ${targetSymbol}/USDT.`;
         res.status(400).json({ ok: false, error: exactErr });
         return;
       }
@@ -10416,7 +10449,8 @@ export function createSalomaApiApp() {
       await new Promise(resolve => setTimeout(resolve, 200));
       const freshBal = await resolveBybitSpotBalanceForBotExchange();
       const exitPrice = Number((book?.bestBid || ticker?.price || 0).toFixed(8));
-      const grossProceeds = exitPrice > 0 ? qty * exitPrice : initialAmountUsdt;
+      const actualSoldQty = sellOrder.executedQty && sellOrder.executedQty > 0 ? sellOrder.executedQty : targetQty;
+      const grossProceeds = exitPrice > 0 ? actualSoldQty * exitPrice : initialAmountUsdt;
       const proceedsUsdt = Number((grossProceeds * 0.999).toFixed(6));
       const pnlUsd = Number((proceedsUsdt - initialAmountUsdt).toFixed(6));
       const pnlAr = Math.round(pnlUsd * USD_TO_MGA);
@@ -10424,7 +10458,8 @@ export function createSalomaApiApp() {
 
       res.json({
         ok: true,
-        soldSymbol: heldSymbol,
+        soldSymbol: targetSymbol,
+        soldQty: Number(actualSoldQty.toFixed(8)),
         exitPrice,
         proceedsUsdt,
         pnlUsd,
