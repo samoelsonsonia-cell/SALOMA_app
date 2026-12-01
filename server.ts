@@ -7640,7 +7640,21 @@ export function createSalomaApiApp() {
           // try mirror domain
         }
       }
-      return cached?.rule || null;
+      if (cached?.rule) return cached.rule;
+      return {
+        symbol: bybitSym,
+        pair: `${baseSym}/USDT`,
+        minOrderAmt: 1,
+        maxOrderAmt: 0,
+        minNotional: 1,
+        minInvestUsdt: 1,
+        minQty: 0,
+        maxQty: 0,
+        qtyStep: '0.0001',
+        tickSize: '0.0001',
+        quotePrecision: '0.01',
+        fetchedAt: new Date().toISOString()
+      };
     } finally {
       clearTimeout(timer);
     }

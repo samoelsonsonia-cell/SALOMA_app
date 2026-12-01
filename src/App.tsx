@@ -2389,6 +2389,58 @@ export default function App() {
     }
   }, [isManualSpotView, sessionToken, bybitSpotPairs.length, refreshBybitSpotData]);
 
+  useEffect(() => {
+    if (!sessionToken || !isManualSpotView) return;
+    const sym = selectedCoin.symbol.toUpperCase().trim();
+    if (!sym || sym === 'USDT') return;
+    let cancelled = false;
+    void apiRequest<{ ok: boolean; rule?: SpotInstrumentRule | null }>(
+      `/api/spot/bybit-instrument-info?symbol=${encodeURIComponent(sym)}`,
+      { token: sessionToken, timeoutMs: 6000 }
+    )
+      .then(res => {
+        if (cancelled) return;
+        if (res?.rule) {
+          setSpotInstrumentRule(res.rule);
+        } else {
+          setSpotInstrumentRule({
+            symbol: `${sym}USDT`,
+            pair: `${sym}/USDT`,
+            minOrderAmt: 1,
+            maxOrderAmt: 0,
+            minNotional: 1,
+            minInvestUsdt: 1,
+            minQty: 0,
+            maxQty: 0,
+            qtyStep: '0.0001',
+            tickSize: '0.0001',
+            quotePrecision: '0.01',
+            fetchedAt: new Date().toISOString()
+          });
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setSpotInstrumentRule({
+          symbol: `${sym}USDT`,
+          pair: `${sym}/USDT`,
+          minOrderAmt: 1,
+          maxOrderAmt: 0,
+          minNotional: 1,
+          minInvestUsdt: 1,
+          minQty: 0,
+          maxQty: 0,
+          qtyStep: '0.0001',
+          tickSize: '0.0001',
+          quotePrecision: '0.01',
+          fetchedAt: new Date().toISOString()
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isManualSpotView, sessionToken, selectedCoin.symbol]);
+
   const countStepDecimals = useCallback((stepStr?: string, fallback = 4): number => {
     const s = String(stepStr || '').trim();
     if (!s) return fallback;
