@@ -7496,6 +7496,12 @@ export function createSalomaApiApp() {
     return Math.min(10, trimmed.length);
   }
 
+  function formatFixedStepNoSciServer(val: number, dec: number): string {
+    if (!Number.isFinite(val) || val <= 0) return '0';
+    const fixed = val.toFixed(Math.max(0, Math.min(10, dec)));
+    return fixed.replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '') || '0';
+  }
+
   function floorToBybitStepServer(val: number, stepStr?: string, fallbackDecimals = 8): string {
     if (!Number.isFinite(val) || val <= 0) return '0';
     const step = parseFloat(String(stepStr || ''));
@@ -7503,9 +7509,9 @@ export function createSalomaApiApp() {
       const dec = countDecimalsFromStepStrServer(stepStr);
       const floored = Math.floor(val / step + 1e-9) * step;
       if (floored <= 0) return '0';
-      return Number(floored.toFixed(dec)).toString();
+      return formatFixedStepNoSciServer(floored, dec);
     }
-    return Number(val.toFixed(fallbackDecimals)).toString();
+    return formatFixedStepNoSciServer(val, fallbackDecimals);
   }
 
   function ceilToBybitStepServer(val: number, stepStr?: string, fallbackDecimals = 8): string {
@@ -7515,9 +7521,9 @@ export function createSalomaApiApp() {
       const dec = countDecimalsFromStepStrServer(stepStr);
       const ceiled = Math.ceil(val / step - 1e-12) * step;
       if (ceiled <= 0) return '0';
-      return Number(ceiled.toFixed(dec)).toString();
+      return formatFixedStepNoSciServer(ceiled, dec);
     }
-    return Number(val.toFixed(fallbackDecimals)).toString();
+    return formatFixedStepNoSciServer(val, fallbackDecimals);
   }
 
   function roundPriceToBybitTickServer(price: number, tickSizeStr?: string): number {
@@ -7541,11 +7547,26 @@ export function createSalomaApiApp() {
       .trim();
     if (!baseSym || baseSym === 'USDT') return null;
 
+    const effectivePrice =
+      livePrice > 0 ? livePrice : bybitSpotPriceFallbackMap.get(baseSym) || getSalomaPriceUsd(baseSym) || 0;
+
     const bybitSym = `${baseSym}USDT`;
     const now = Date.now();
     const cached = singleSpotInstrumentCache.get(bybitSym);
     if (cached && now - cached.ts < 8000) {
-      return cached.rule;
+      const baseCached = cached.rule;
+      if (effectivePrice > 0 && baseCached.minQty > 0) {
+        const dynMin = Math.max(baseCached.minOrderAmt, baseCached.minQty * effectivePrice);
+        if (dynMin > baseCached.minNotional) {
+          const minNotional = Number(dynMin.toFixed(4));
+          return {
+            ...baseCached,
+            minNotional,
+            minInvestUsdt: Number(minNotional.toFixed(2))
+          };
+        }
+      }
+      return baseCached;
     }
 
     const controller = new AbortController();
@@ -7594,13 +7615,10 @@ export function createSalomaApiApp() {
           const qtyStep = String(lot.qtyStep || lot.basePrecision || '0.0001').trim() || '0.0001';
           const quotePrecision = String(lot.quotePrecision || '0.01').trim() || '0.01';
           const tickSize = String(priceF.tickSize || '0.0001').trim() || '0.0001';
-          const minQtyNotional = minQty > 0 && livePrice > 0 ? minQty * livePrice : 0;
+          const minQtyNotional = minQty > 0 && effectivePrice > 0 ? minQty * effectivePrice : 0;
           const rawMinNotional = Math.max(minOrderAmt, minQtyNotional);
           const minNotional = Number((rawMinNotional > 0 ? rawMinNotional : 1).toFixed(4));
-          // Montant Min = minNotional + frais Bybit 0.1% + marge 2%
-          const minInvestUsdt = Number(
-            (Math.ceil(minNotional * (1 + 0.001 + 0.02) * 100) / 100).toFixed(2)
-          );
+          const minInvestUsdt = Number(minNotional.toFixed(2));
 
           const rule: BybitSpotSingleInstrumentRule = {
             symbol: bybitSym,
@@ -7797,7 +7815,6 @@ export function createSalomaApiApp() {
   }
 
   app.post('/api/spot/cycle-auto-spread/run', requireAuth, requireVerified, async (req: AuthedRequest, res: Response) => {
-    const ANTI_170140_MIN_USD = 1.05;
     try {
       const spotOnlyGuard = assertBotExchangeSpotOnly({
         executionMode: 'SPOT_ONLY',
@@ -7838,13 +7855,11 @@ export function createSalomaApiApp() {
         return;
       }
 
-      const [market, balBefore, bookA, bookB, ruleA, ruleB] = await Promise.all([
+      const [market, balBefore, bookA, bookB] = await Promise.all([
         fetchAllBybitSpotPairsForExchange(),
         resolveBybitSpotBalanceForBotExchange(),
         fetchDetailedBybitSpotOrderbook(coinA),
-        fetchDetailedBybitSpotOrderbook(coinB),
-        fetchBybitSpotInstrumentRule(coinA, 0),
-        fetchBybitSpotInstrumentRule(coinB, 0)
+        fetchDetailedBybitSpotOrderbook(coinB)
       ]);
 
       if (!balBefore.connected) {
@@ -7858,6 +7873,35 @@ export function createSalomaApiApp() {
 
       const tickerA = market.pairs.find(p => p.symbol === coinA);
       const tickerB = market.pairs.find(p => p.symbol === coinB);
+      const askPriceA = bookA?.bestAsk || bookA?.midPrice || tickerA?.price || 0;
+      const bidPriceA = bookA?.bestBid || bookA?.midPrice || tickerA?.price || 0;
+      const askPriceB = bookB?.bestAsk || bookB?.midPrice || tickerB?.price || 0;
+      const bidPriceB = bookB?.bestBid || bookB?.midPrice || tickerB?.price || 0;
+      if (askPriceA <= 0 || askPriceB <= 0) {
+        res.status(503).json({
+          ok: false,
+          error: `Prix réel Bybit introuvable pour ${coinA} ou ${coinB}.`
+        });
+        return;
+      }
+
+      const [ruleA, ruleB] = await Promise.all([
+        fetchBybitSpotInstrumentRule(coinA, askPriceA),
+        fetchBybitSpotInstrumentRule(coinB, askPriceB)
+      ]);
+
+      if (!ruleA || !ruleB) {
+        res.status(503).json({
+          ok: false,
+          error: `Impossible de lire le Min Réel Bybit via API pour ${coinA} ou ${coinB}.`
+        });
+        return;
+      }
+
+      const minRealA = ruleA.minNotional;
+      const minRealB = ruleB.minNotional;
+      const minCycleUsdt = Math.max(minRealA, minRealB);
+
       const pctA = Number((tickerA?.change24hPct ?? 0).toFixed(2));
       const pctB = Number((tickerB?.change24hPct ?? 0).toFixed(2));
 
@@ -7896,57 +7940,56 @@ export function createSalomaApiApp() {
       }
 
       const usdtBefore = Number(balBefore.usdtBalance || 0);
-      // Ne pas soustraire les frais du montant de l'ordre (Anti-170140)
-      const orderUsdt = Number(((usdtBefore * investPct) / 100).toFixed(4));
-      if (orderUsdt < ANTI_170140_MIN_USD) {
+      if (usdtBefore < minCycleUsdt) {
         res.status(400).json({
           ok: false,
           anti170140Blocked: true,
           usdtBalance: usdtBefore,
-          error: `Anti-170140 : Montant (${orderUsdt.toFixed(2)} USDT) < 1.05$ minimum. Solde Bybit = ${usdtBefore.toFixed(2)} USDT.`
+          minRealUsdt: minCycleUsdt,
+          error: `Solde insuffisant, il faut ${minCycleUsdt.toFixed(2)} USDT pour ce coin`
         });
         return;
       }
 
-      const askPriceA = bookA?.bestAsk || bookA?.midPrice || tickerA?.price || 0;
-      const bidPriceA = bookA?.bestBid || bookA?.midPrice || tickerA?.price || 0;
-      const askPriceB = bookB?.bestAsk || bookB?.midPrice || tickerB?.price || 0;
-      const bidPriceB = bookB?.bestBid || bookB?.midPrice || tickerB?.price || 0;
-      if (askPriceA <= 0 || askPriceB <= 0) {
-        res.status(503).json({
+      const orderUsdt = Number(((usdtBefore * investPct) / 100).toFixed(4));
+      if (orderUsdt < minCycleUsdt) {
+        res.status(400).json({
           ok: false,
-          error: `Prix réel Bybit introuvable pour ${coinA} ou ${coinB}.`
+          anti170140Blocked: true,
+          usdtBalance: usdtBefore,
+          minRealUsdt: minCycleUsdt,
+          error: `Montant (${orderUsdt.toFixed(2)} USDT) < Min Réel Bybit: ${minCycleUsdt.toFixed(2)} USDT.`
         });
         return;
       }
 
-      const stepA = ruleA?.qtyStep || '0.0001';
-      const stepB = ruleB?.qtyStep || '0.0001';
-      const quoteStepA = ruleA?.quotePrecision || '0.01';
-      const quoteStepB = ruleB?.quotePrecision || '0.01';
+      const stepA = ruleA.qtyStep || '0.0001';
+      const stepB = ruleB.qtyStep || '0.0001';
+      const quoteStepA = ruleA.quotePrecision || '0.01';
+      const quoteStepB = ruleB.quotePrecision || '0.01';
       const orderIds: string[] = [];
       const steps: string[] = [];
       const dustNotes: string[] = [];
 
-      // 1) BUY A (USDT -> A) : arrondir Qté vers le HAUT (ceil) avec qtyStep pour Qté x Prix >= 1.05$
+      // 1) BUY A (USDT -> A) : Qté = ceil(Montant / Prix) avec Min Réel Bybit
       let qtyACeilStr = ceilToBybitStepServer(orderUsdt / askPriceA, stepA, 8);
-      if (Number(qtyACeilStr) * askPriceA < ANTI_170140_MIN_USD) {
-        qtyACeilStr = ceilToBybitStepServer(ANTI_170140_MIN_USD / askPriceA, stepA, 8);
+      if (Number(qtyACeilStr) * askPriceA < minRealA) {
+        qtyACeilStr = ceilToBybitStepServer(minRealA / askPriceA, stepA, 8);
       }
       const buyACost = Number(qtyACeilStr) * askPriceA;
-      const useBaseForBuyA = buyACost >= ANTI_170140_MIN_USD && buyACost <= usdtBefore;
-      const buyAQuoteStr = ceilToBybitStepServer(Math.max(ANTI_170140_MIN_USD, orderUsdt), quoteStepA, 2);
+      const useBaseForBuyA = buyACost >= minRealA && buyACost <= usdtBefore;
+      const buyAQuoteStr = ceilToBybitStepServer(Math.max(minRealA, orderUsdt), quoteStepA, 2);
       const buyAQtyStr = useBaseForBuyA
         ? qtyACeilStr
         : Number(buyAQuoteStr) <= usdtBefore
         ? buyAQuoteStr
         : floorToBybitStepServer(usdtBefore, quoteStepA, 2);
 
-      if (useBaseForBuyA ? Number(buyAQtyStr) * askPriceA < ANTI_170140_MIN_USD : Number(buyAQtyStr) < ANTI_170140_MIN_USD) {
+      if (useBaseForBuyA ? Number(buyAQtyStr) * askPriceA < minRealA : Number(buyAQtyStr) < minRealA) {
         res.status(400).json({
           ok: false,
           anti170140Blocked: true,
-          error: `Anti-170140 : ordre BUY ${coinA} < 1.05$ refusé avant envoi.`
+          error: `Solde insuffisant, il faut ${minRealA.toFixed(2)} USDT pour ce coin`
         });
         return;
       }
@@ -7968,19 +8011,18 @@ export function createSalomaApiApp() {
       orderIds.push(buyARes.orderId);
       steps.push(`BUY ${coinA} OK (${buyARes.orderId})`);
 
-      // 2) ÉCHANGE IMMÉDIAT A -> B (ne pas attendre que A monte)
+      // 2) ÉCHANGE IMMÉDIAT A -> B
       await new Promise(resolve => setTimeout(resolve, 250));
       const balA1 = await checkSponsorAssetBalance('bybit', coinA);
       const heldAQty = balA1.connected ? balA1.available : 0;
 
-      // Vérifier paire directe Spot A/B si disponible & liquide >= 1.05$
       let exchangedDirect = false;
       const directCross = bybitSpotDirectCrossPairsCache?.map.get(`${coinA}/${coinB}`);
-      if (directCross && heldAQty > 0 && heldAQty * bidPriceA >= ANTI_170140_MIN_USD) {
+      if (directCross && heldAQty > 0 && heldAQty * bidPriceA >= minRealA) {
         const directBook = await fetchRealBybitOrderbook(coinA, coinB, askPriceB);
         if (directBook && directBook.isRealLiquid && directBook.spreadPct <= 0.6) {
           const directQtyStr = floorToBybitStepServer(heldAQty, stepA, 8);
-          if (Number(directQtyStr) * bidPriceA >= ANTI_170140_MIN_USD) {
+          if (Number(directQtyStr) * bidPriceA >= minRealA) {
             const directRes = await executeRealBybitSpotCycleOrder({
               symbol: directCross.bybitSymbol,
               side: 'Sell',
@@ -7997,14 +8039,13 @@ export function createSalomaApiApp() {
       }
 
       if (!exchangedDirect) {
-        // Jambe A -> USDT puis USDT -> B immédiatement
-        if (heldAQty > 0 && heldAQty * bidPriceA >= ANTI_170140_MIN_USD) {
+        if (heldAQty > 0 && heldAQty * bidPriceA >= minRealA) {
           let sellQtyAStr = floorToBybitStepServer(heldAQty, stepA, 8);
-          if (Number(sellQtyAStr) * bidPriceA < ANTI_170140_MIN_USD) {
-            const ceilMinA = ceilToBybitStepServer(ANTI_170140_MIN_USD / bidPriceA, stepA, 8);
+          if (Number(sellQtyAStr) * bidPriceA < minRealA) {
+            const ceilMinA = ceilToBybitStepServer(minRealA / bidPriceA, stepA, 8);
             if (Number(ceilMinA) <= heldAQty) sellQtyAStr = ceilMinA;
           }
-          if (Number(sellQtyAStr) * bidPriceA >= ANTI_170140_MIN_USD) {
+          if (Number(sellQtyAStr) * bidPriceA >= minRealA) {
             const sellARes = await executeRealBybitSpotCycleOrder({
               symbol: `${coinA}USDT`,
               side: 'Sell',
@@ -8028,21 +8069,21 @@ export function createSalomaApiApp() {
         const balMid = await resolveBybitSpotBalanceForBotExchange();
         const estProceedsA = heldAQty * bidPriceA;
         const rawBudgetB = Math.min(balMid.usdtBalance, Math.max(orderUsdt, estProceedsA));
-        if (balMid.connected && rawBudgetB >= ANTI_170140_MIN_USD) {
+        if (balMid.connected && rawBudgetB >= minRealB) {
           let qtyBCeilStr = ceilToBybitStepServer(rawBudgetB / askPriceB, stepB, 8);
-          if (Number(qtyBCeilStr) * askPriceB < ANTI_170140_MIN_USD) {
-            qtyBCeilStr = ceilToBybitStepServer(ANTI_170140_MIN_USD / askPriceB, stepB, 8);
+          if (Number(qtyBCeilStr) * askPriceB < minRealB) {
+            qtyBCeilStr = ceilToBybitStepServer(minRealB / askPriceB, stepB, 8);
           }
           const buyBCost = Number(qtyBCeilStr) * askPriceB;
-          const useBaseForBuyB = buyBCost >= ANTI_170140_MIN_USD && buyBCost <= balMid.usdtBalance;
-          const buyBQuoteStr = ceilToBybitStepServer(Math.max(ANTI_170140_MIN_USD, rawBudgetB), quoteStepB, 2);
+          const useBaseForBuyB = buyBCost >= minRealB && buyBCost <= balMid.usdtBalance;
+          const buyBQuoteStr = ceilToBybitStepServer(Math.max(minRealB, rawBudgetB), quoteStepB, 2);
           const buyBQtyStr = useBaseForBuyB
             ? qtyBCeilStr
             : Number(buyBQuoteStr) <= balMid.usdtBalance
             ? buyBQuoteStr
             : floorToBybitStepServer(balMid.usdtBalance, quoteStepB, 2);
 
-          if (useBaseForBuyB ? Number(buyBQtyStr) * askPriceB >= ANTI_170140_MIN_USD : Number(buyBQtyStr) >= ANTI_170140_MIN_USD) {
+          if (useBaseForBuyB ? Number(buyBQtyStr) * askPriceB >= minRealB : Number(buyBQtyStr) >= minRealB) {
             const buyBRes = await executeRealBybitSpotCycleOrder({
               symbol: `${coinB}USDT`,
               side: 'Buy',
@@ -8073,16 +8114,15 @@ export function createSalomaApiApp() {
       const heldQtyB = balB2.connected ? balB2.available : 0;
       const abValueUsdt = Number((remQtyA * bidPriceA + heldQtyB * bidPriceB).toFixed(4));
 
-      // Vendre tout A restant -> USDT séparément
       if (remQtyA > 0) {
         const remValA = remQtyA * bidPriceA;
-        if (remValA >= ANTI_170140_MIN_USD) {
+        if (remValA >= minRealA) {
           let remSellAStr = floorToBybitStepServer(remQtyA, stepA, 8);
-          if (Number(remSellAStr) * bidPriceA < ANTI_170140_MIN_USD) {
-            const ceilRemA = ceilToBybitStepServer(ANTI_170140_MIN_USD / bidPriceA, stepA, 8);
+          if (Number(remSellAStr) * bidPriceA < minRealA) {
+            const ceilRemA = ceilToBybitStepServer(minRealA / bidPriceA, stepA, 8);
             if (Number(ceilRemA) <= remQtyA) remSellAStr = ceilRemA;
           }
-          if (Number(remSellAStr) * bidPriceA >= ANTI_170140_MIN_USD) {
+          if (Number(remSellAStr) * bidPriceA >= minRealA) {
             const remResA = await executeRealBybitSpotCycleOrder({
               symbol: `${coinA}USDT`,
               side: 'Sell',
@@ -8097,20 +8137,19 @@ export function createSalomaApiApp() {
             }
           }
         } else {
-          dustNotes.push(`${coinA} restant (${remValA.toFixed(4)} USDT) < 1.05$ anti-170140`);
+          dustNotes.push(`${coinA} restant (${remValA.toFixed(4)} USDT) < Min Réel Bybit ${minRealA.toFixed(2)} USDT`);
         }
       }
 
-      // Vendre tout B -> USDT séparément
       if (heldQtyB > 0) {
         const valB = heldQtyB * bidPriceB;
-        if (valB >= ANTI_170140_MIN_USD) {
+        if (valB >= minRealB) {
           let sellBStr = floorToBybitStepServer(heldQtyB, stepB, 8);
-          if (Number(sellBStr) * bidPriceB < ANTI_170140_MIN_USD) {
-            const ceilB = ceilToBybitStepServer(ANTI_170140_MIN_USD / bidPriceB, stepB, 8);
+          if (Number(sellBStr) * bidPriceB < minRealB) {
+            const ceilB = ceilToBybitStepServer(minRealB / bidPriceB, stepB, 8);
             if (Number(ceilB) <= heldQtyB) sellBStr = ceilB;
           }
-          if (Number(sellBStr) * bidPriceB >= ANTI_170140_MIN_USD) {
+          if (Number(sellBStr) * bidPriceB >= minRealB) {
             const resB = await executeRealBybitSpotCycleOrder({
               symbol: `${coinB}USDT`,
               side: 'Sell',
@@ -8129,11 +8168,10 @@ export function createSalomaApiApp() {
             steps.push(`AB->USDT (${coinB}) OK (${resB.orderId})`);
           }
         } else {
-          dustNotes.push(`${coinB} (${valB.toFixed(4)} USDT) < 1.05$ anti-170140`);
+          dustNotes.push(`${coinB} (${valB.toFixed(4)} USDT) < Min Réel Bybit ${minRealB.toFixed(2)} USDT`);
         }
       }
 
-      // 4) PREUVE RÉELLE BYBIT OBLIGATOIRE : vérifier le solde Bybit après cycle
       await new Promise(resolve => setTimeout(resolve, 350));
       const balAfter = await resolveBybitSpotBalanceForBotExchange();
       const usdtAfter = Number(balAfter.usdtBalance || 0);
@@ -8171,7 +8209,6 @@ export function createSalomaApiApp() {
   });
 
   app.post('/api/spot/manual/buy', requireAuth, requireVerified, async (req: AuthedRequest, res: Response) => {
-    const ANTI_170140_MIN_USD = 1.05;
     try {
       const spotOnlyGuard = assertBotExchangeSpotOnly({
         executionMode: 'SPOT_ONLY',
@@ -8207,11 +8244,10 @@ export function createSalomaApiApp() {
       const requestedUsdtRaw = Number(req.body?.amountUsdt || 0);
       const investPctRaw = Number(req.body?.investPct || 0);
 
-      const [market, balBefore, book, rule, coinBalBefore] = await Promise.all([
+      const [market, balBefore, book, coinBalBefore] = await Promise.all([
         fetchAllBybitSpotPairsForExchange(),
         resolveBybitSpotBalanceForBotExchange(),
         fetchDetailedBybitSpotOrderbook(sym),
-        fetchBybitSpotInstrumentRule(sym, 0),
         checkSponsorAssetBalance('bybit', sym)
       ]);
 
@@ -8236,6 +8272,27 @@ export function createSalomaApiApp() {
         return;
       }
 
+      const rule = await fetchBybitSpotInstrumentRule(sym, askPrice);
+      if (!rule) {
+        res.status(503).json({
+          ok: false,
+          error: `Impossible de lire le Min Réel Bybit via API pour ${sym}/USDT.`
+        });
+        return;
+      }
+
+      const minReal = rule.minNotional;
+      if (usdtBefore < minReal) {
+        res.status(400).json({
+          ok: false,
+          anti170140Blocked: true,
+          usdtBalance: usdtBefore,
+          minRealUsdt: minReal,
+          error: `Solde insuffisant, il faut ${minReal.toFixed(2)} USDT pour ce coin`
+        });
+        return;
+      }
+
       const orderUsdt =
         Number.isFinite(requestedUsdtRaw) && requestedUsdtRaw > 0
           ? Number(requestedUsdtRaw.toFixed(4))
@@ -8243,13 +8300,13 @@ export function createSalomaApiApp() {
           ? Number(((usdtBefore * Math.min(100, Math.max(10, investPctRaw))) / 100).toFixed(4))
           : 0;
 
-      const minRequired = Math.max(ANTI_170140_MIN_USD, rule?.minInvestUsdt || ANTI_170140_MIN_USD);
-      if (orderUsdt < ANTI_170140_MIN_USD) {
+      if (orderUsdt < minReal) {
         res.status(400).json({
           ok: false,
           anti170140Blocked: true,
           usdtBalance: usdtBefore,
-          error: `Anti-170140 : Montant (${orderUsdt.toFixed(2)} USDT) < 1.05$ minimum. Minimum ${sym}/USDT = ${minRequired.toFixed(2)} USDT.`
+          minRealUsdt: minReal,
+          error: `Montant (${orderUsdt.toFixed(2)} USDT) < Min Réel Bybit: ${minReal.toFixed(2)} USDT.`
         });
         return;
       }
@@ -8263,16 +8320,16 @@ export function createSalomaApiApp() {
         return;
       }
 
-      const qtyStep = rule?.qtyStep || '0.0001';
-      const quoteStep = rule?.quotePrecision || '0.01';
+      const qtyStep = rule.qtyStep || '0.0001';
+      const quoteStep = rule.quotePrecision || '0.01';
       let qtyCeilStr = ceilToBybitStepServer(orderUsdt / askPrice, qtyStep, 8);
-      if (Number(qtyCeilStr) * askPrice < ANTI_170140_MIN_USD) {
-        qtyCeilStr = ceilToBybitStepServer(ANTI_170140_MIN_USD / askPrice, qtyStep, 8);
+      if (Number(qtyCeilStr) * askPrice < minReal) {
+        qtyCeilStr = ceilToBybitStepServer(minReal / askPrice, qtyStep, 8);
       }
 
       const baseCost = Number(qtyCeilStr) * askPrice;
-      const useBaseCoin = baseCost >= ANTI_170140_MIN_USD && baseCost <= usdtBefore;
-      let quoteQtyStr = ceilToBybitStepServer(Math.max(ANTI_170140_MIN_USD, orderUsdt), quoteStep, 2);
+      const useBaseCoin = baseCost >= minReal && baseCost <= usdtBefore;
+      let quoteQtyStr = ceilToBybitStepServer(Math.max(minReal, orderUsdt), quoteStep, 2);
       if (Number(quoteQtyStr) > usdtBefore) {
         quoteQtyStr = floorToBybitStepServer(usdtBefore, quoteStep, 2);
       }
@@ -8280,11 +8337,12 @@ export function createSalomaApiApp() {
       const finalQtyStr = useBaseCoin ? qtyCeilStr : quoteQtyStr;
       const finalNotional = useBaseCoin ? Number(finalQtyStr) * askPrice : Number(finalQtyStr);
 
-      if (!finalQtyStr || Number(finalQtyStr) <= 0 || finalNotional < ANTI_170140_MIN_USD) {
+      if (!finalQtyStr || Number(finalQtyStr) <= 0 || finalNotional < minReal) {
         res.status(400).json({
           ok: false,
           anti170140Blocked: true,
-          error: `Anti-170140 : ordre BUY ${sym}/USDT (${finalNotional.toFixed(2)}$) < 1.05$ refusé avant envoi.`
+          minRealUsdt: minReal,
+          error: `Solde insuffisant, il faut ${minReal.toFixed(2)} USDT pour ce coin`
         });
         return;
       }
@@ -8329,6 +8387,7 @@ export function createSalomaApiApp() {
         pair: `${sym}/USDT`,
         price: askPrice,
         changePctNow,
+        minRealUsdt: minReal,
         amountUsdt: spentUsdt > 0 ? Number(spentUsdt.toFixed(4)) : orderUsdt,
         executedQty: gainedCoinQty > 0 ? gainedCoinQty : useBaseCoin ? Number(finalQtyStr) : Number((orderUsdt / askPrice).toFixed(8)),
         orderId: orderRes.orderId,
@@ -8346,7 +8405,6 @@ export function createSalomaApiApp() {
   });
 
   app.post('/api/spot/manual/sell', requireAuth, requireVerified, async (req: AuthedRequest, res: Response) => {
-    const ANTI_170140_MIN_USD = 1.05;
     try {
       const spotOnlyGuard = assertBotExchangeSpotOnly({
         executionMode: 'SPOT_ONLY',
@@ -8383,11 +8441,10 @@ export function createSalomaApiApp() {
       const requestedCoinRaw = Number(req.body?.amountCoin || 0);
       const sellAllFlag = Boolean(req.body?.sellAll);
 
-      const [market, balBefore, book, rule, coinBalBefore] = await Promise.all([
+      const [market, balBefore, book, coinBalBefore] = await Promise.all([
         fetchAllBybitSpotPairsForExchange(),
         resolveBybitSpotBalanceForBotExchange(),
         fetchDetailedBybitSpotOrderbook(sym),
-        fetchBybitSpotInstrumentRule(sym, 0),
         checkSponsorAssetBalance('bybit', sym)
       ]);
 
@@ -8410,27 +8467,39 @@ export function createSalomaApiApp() {
         return;
       }
 
+      const rule = await fetchBybitSpotInstrumentRule(sym, bidPrice);
+      if (!rule) {
+        res.status(503).json({
+          ok: false,
+          error: `Impossible de lire le Min Réel Bybit via API pour ${sym}/USDT.`
+        });
+        return;
+      }
+      const minReal = rule.minNotional;
+
       if (heldQty <= 0) {
         res.status(400).json({
           ok: false,
           usdtBalance: balBefore.usdtBalance,
-          error: `Aucun ${sym} disponible dans ton compte Bybit Spot.`
+          minRealUsdt: minReal,
+          error: `Solde insuffisant, il faut ${minReal.toFixed(2)} USDT pour ce coin`
         });
         return;
       }
 
       const heldValUsdt = heldQty * bidPrice;
-      if (heldValUsdt < ANTI_170140_MIN_USD) {
+      if (heldValUsdt < minReal) {
         res.status(400).json({
           ok: false,
           anti170140Blocked: true,
           usdtBalance: balBefore.usdtBalance,
-          error: `Anti-170140 : Solde ${sym} (${heldValUsdt.toFixed(2)} USDT) < 1.05$ minimum Bybit.`
+          minRealUsdt: minReal,
+          error: `Solde insuffisant, il faut ${minReal.toFixed(2)} USDT pour ce coin`
         });
         return;
       }
 
-      const qtyStep = rule?.qtyStep || '0.0001';
+      const qtyStep = rule.qtyStep || '0.0001';
       let targetQty = heldQty;
       if (!sellAllFlag) {
         if (requestedCoinRaw > 0) {
@@ -8447,19 +8516,20 @@ export function createSalomaApiApp() {
       if (Number(sellQtyStr) > heldQty) {
         sellQtyStr = floorToBybitStepServer(heldQty, qtyStep, 8);
       }
-      if (Number(sellQtyStr) * bidPrice < ANTI_170140_MIN_USD) {
-        const minCeilStr = ceilToBybitStepServer(ANTI_170140_MIN_USD / bidPrice, qtyStep, 8);
+      if (Number(sellQtyStr) * bidPrice < minReal) {
+        const minCeilStr = ceilToBybitStepServer(minReal / bidPrice, qtyStep, 8);
         if (Number(minCeilStr) <= heldQty) {
           sellQtyStr = minCeilStr;
         }
       }
 
       const finalNotional = Number(sellQtyStr) * bidPrice;
-      if (!sellQtyStr || Number(sellQtyStr) <= 0 || finalNotional < ANTI_170140_MIN_USD) {
+      if (!sellQtyStr || Number(sellQtyStr) <= 0 || finalNotional < minReal) {
         res.status(400).json({
           ok: false,
           anti170140Blocked: true,
-          error: `Anti-170140 : ordre SELL ${sym}/USDT (${finalNotional.toFixed(2)}$) < 1.05$ refusé avant envoi.`
+          minRealUsdt: minReal,
+          error: `Solde insuffisant, il faut ${minReal.toFixed(2)} USDT pour ce coin`
         });
         return;
       }
@@ -8495,6 +8565,7 @@ export function createSalomaApiApp() {
         pair: `${sym}/USDT`,
         price: bidPrice,
         changePctNow,
+        minRealUsdt: minReal,
         amountUsdt: receivedUsdt > 0 ? receivedUsdt : Number(finalNotional.toFixed(4)),
         executedQty: Number(sellQtyStr),
         orderId: orderRes.orderId,
@@ -8512,7 +8583,6 @@ export function createSalomaApiApp() {
   });
 
   app.post('/api/spot/manual/exchange-to-usdt', requireAuth, requireVerified, async (req: AuthedRequest, res: Response) => {
-    const ANTI_170140_MIN_USD = 1.05;
     try {
       const spotOnlyGuard = assertBotExchangeSpotOnly({
         executionMode: 'SPOT_ONLY',
@@ -8542,9 +8612,12 @@ export function createSalomaApiApp() {
         .trim();
 
       const market = await fetchAllBybitSpotPairsForExchange();
-      const [balBefore, roWallet] = await Promise.all([
+      const [balBefore, roWallet, prefRule] = await Promise.all([
         resolveBybitSpotBalanceForBotExchange(),
-        fetchBybitSpotWalletCoinsReadOnly(market.pairs)
+        fetchBybitSpotWalletCoinsReadOnly(market.pairs),
+        preferredSym && preferredSym !== 'USDT'
+          ? fetchBybitSpotInstrumentRule(preferredSym, 0)
+          : Promise.resolve(null)
       ]);
 
       if (!balBefore.connected) {
@@ -8558,7 +8631,6 @@ export function createSalomaApiApp() {
 
       const usdtBefore = Number(balBefore.usdtBalance || 0);
       const candidates = (roWallet.coins || []).filter(c => c.coin !== 'USDT' && c.qty > 0);
-      // Prioriser le coin sélectionné s'il est détenu, puis tous les autres coins non-USDT détenus >= 1.05$
       candidates.sort((a, b) => {
         if (preferredSym && a.coin === preferredSym) return -1;
         if (preferredSym && b.coin === preferredSym) return 1;
@@ -8574,12 +8646,12 @@ export function createSalomaApiApp() {
         orderId: string;
       }> = [];
       const dustNotes: string[] = [];
+      let lastMinReal = prefRule?.minNotional || 0;
 
       for (const c of candidates) {
         const sym = c.coin;
-        const [book, rule, liveCoinBal] = await Promise.all([
+        const [book, liveCoinBal] = await Promise.all([
           fetchDetailedBybitSpotOrderbook(sym),
-          fetchBybitSpotInstrumentRule(sym, 0),
           checkSponsorAssetBalance('bybit', sym)
         ]);
         const heldQty = liveCoinBal.connected ? Number(liveCoinBal.available || 0) : c.qty;
@@ -8588,20 +8660,28 @@ export function createSalomaApiApp() {
         const changePctNow = Number((ticker?.change24hPct ?? 0).toFixed(2));
         if (heldQty <= 0 || bidPrice <= 0) continue;
 
+        const rule = await fetchBybitSpotInstrumentRule(sym, bidPrice);
+        if (!rule) {
+          dustNotes.push(`${sym}: règle Min Réel Bybit indisponible`);
+          continue;
+        }
+        const minReal = rule.minNotional;
+        if (!lastMinReal) lastMinReal = minReal;
+
         const valUsdt = heldQty * bidPrice;
-        if (valUsdt < ANTI_170140_MIN_USD) {
-          dustNotes.push(`${sym} (${valUsdt.toFixed(2)} USDT) < 1.05$ Anti-170140`);
+        if (valUsdt < minReal) {
+          dustNotes.push(`${sym} (${valUsdt.toFixed(2)} USDT) < Min Réel Bybit ${minReal.toFixed(2)} USDT`);
           continue;
         }
 
-        const qtyStep = rule?.qtyStep || '0.0001';
+        const qtyStep = rule.qtyStep || '0.0001';
         let sellQtyStr = floorToBybitStepServer(heldQty, qtyStep, 8);
-        if (Number(sellQtyStr) * bidPrice < ANTI_170140_MIN_USD) {
-          const minCeilStr = ceilToBybitStepServer(ANTI_170140_MIN_USD / bidPrice, qtyStep, 8);
+        if (Number(sellQtyStr) * bidPrice < minReal) {
+          const minCeilStr = ceilToBybitStepServer(minReal / bidPrice, qtyStep, 8);
           if (Number(minCeilStr) <= heldQty) sellQtyStr = minCeilStr;
         }
-        if (!sellQtyStr || Number(sellQtyStr) * bidPrice < ANTI_170140_MIN_USD) {
-          dustNotes.push(`${sym} (${valUsdt.toFixed(2)} USDT) < 1.05$ Anti-170140`);
+        if (!sellQtyStr || Number(sellQtyStr) * bidPrice < minReal) {
+          dustNotes.push(`${sym} (${valUsdt.toFixed(2)} USDT) < Min Réel Bybit ${minReal.toFixed(2)} USDT`);
           continue;
         }
 
@@ -8638,13 +8718,16 @@ export function createSalomaApiApp() {
       }
 
       if (orderIds.length === 0) {
+        const minDisplay = lastMinReal > 0 ? lastMinReal.toFixed(2) : null;
         res.status(400).json({
           ok: false,
           usdtBalance: usdtBefore,
           error:
-            dustNotes.length > 0
-              ? `ÉCHANGE TO USDT bloqué (< 1.05$ Anti-170140) : ${dustNotes.join(' • ')}`
-              : `Aucun coin non-USDT >= 1.05$ disponible dans ton compte Bybit Spot à convertir en USDT.`
+            minDisplay
+              ? `Solde insuffisant, il faut ${minDisplay} USDT pour ce coin${dustNotes.length > 0 ? ` (${dustNotes.join(' • ')})` : ''}`
+              : dustNotes.length > 0
+              ? dustNotes.join(' • ')
+              : `Aucun coin non-USDT disponible pour ÉCHANGE TO USDT sur Bybit Spot.`
         });
         return;
       }

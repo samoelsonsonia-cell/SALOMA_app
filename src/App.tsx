@@ -2416,6 +2416,20 @@ export default function App() {
     [countStepDecimals]
   );
 
+  const ceilToBybitStep = useCallback(
+    (val: number, stepStr?: string, fallbackDecimals = 6): number => {
+      if (!Number.isFinite(val) || val <= 0) return 0;
+      const step = parseFloat(String(stepStr || ''));
+      if (Number.isFinite(step) && step > 0) {
+        const dec = countStepDecimals(stepStr, fallbackDecimals);
+        const ceiled = Math.ceil(val / step - 1e-12) * step;
+        return ceiled > 0 ? Number(ceiled.toFixed(dec)) : 0;
+      }
+      return Number(val.toFixed(fallbackDecimals));
+    },
+    [countStepDecimals]
+  );
+
   const roundPriceToBybitTick = useCallback(
     (price: number, tickSizeStr?: string): number => {
       if (!Number.isFinite(price) || price <= 0) return 0;
@@ -2443,13 +2457,12 @@ export default function App() {
 
   const spotMinNotionalUsdt = useMemo(() => {
     if (activeSpotRule && activeSpotRule.minNotional > 0) return activeSpotRule.minNotional;
-    return MIN_SPOT_USD;
+    return 0;
   }, [activeSpotRule]);
 
   const spotMinInvestUsdt = useMemo(() => {
-    if (activeSpotRule && activeSpotRule.minInvestUsdt > 0) return activeSpotRule.minInvestUsdt;
-    return Number((Math.ceil(MIN_SPOT_USD * (1 + 0.001 + 0.02) * 100) / 100).toFixed(2));
-  }, [activeSpotRule]);
+    return spotMinNotionalUsdt;
+  }, [spotMinNotionalUsdt]);
 
   const spotLivePair = useMemo(
     () =>
@@ -2500,18 +2513,28 @@ export default function App() {
     return spotNumericInput * (spotRealPrice || 0);
   }, [spotOrderUnit, spotNumericInput, spotRealPrice]);
 
+  const spotMinQtyCeil = useMemo(() => {
+    if (spotMinNotionalUsdt <= 0 || !spotRealPrice || spotRealPrice <= 0) return 0;
+    return activeSpotRule?.qtyStep
+      ? ceilToBybitStep(spotMinNotionalUsdt / spotRealPrice, activeSpotRule.qtyStep, spotQtyDecimals)
+      : Number((spotMinNotionalUsdt / spotRealPrice).toFixed(spotQtyDecimals));
+  }, [spotMinNotionalUsdt, spotRealPrice, activeSpotRule, spotQtyDecimals, ceilToBybitStep]);
+
+  const spotIsBalanceInsufficient =
+    isSpotBybitReady && spotMinNotionalUsdt > 0 && spotTotalBalanceUsdt < spotMinNotionalUsdt;
+
   const spotOrderCryptoEquiv = useMemo(() => {
     if (spotOrderUnit === 'CRYPTO') {
       return activeSpotRule?.qtyStep
-        ? floorToBybitStep(spotNumericInput, activeSpotRule.qtyStep, 6)
+        ? ceilToBybitStep(spotNumericInput, activeSpotRule.qtyStep, 6)
         : spotNumericInput;
     }
     const p = spotRealPrice || 1;
     const rawQty = p > 0 ? spotNumericInput / p : 0;
     return activeSpotRule?.qtyStep
-      ? floorToBybitStep(rawQty, activeSpotRule.qtyStep, 6)
+      ? ceilToBybitStep(rawQty, activeSpotRule.qtyStep, 6)
       : rawQty;
-  }, [spotOrderUnit, spotNumericInput, spotRealPrice, activeSpotRule, floorToBybitStep]);
+  }, [spotOrderUnit, spotNumericInput, spotRealPrice, activeSpotRule, ceilToBybitStep]);
 
   const spotDisplayedMontantUsdt = useMemo(() => {
     if (selectedSpotPercent !== null) {
@@ -2765,6 +2788,37 @@ export default function App() {
     return () => clearInterval(timer);
   }, [cycleAutoRunning, isManualSpotView, executeOneSpreadCycle]);
 
+  const [cycleMinRealUsdt, setCycleMinRealUsdt] = useState<number>(0);
+
+  useEffect(() => {
+    if (!isManualSpotView || !sessionToken) return;
+    let cancelled = false;
+    const loadCycleMins = async () => {
+      try {
+        const [resA, resB] = await Promise.all([
+          apiRequest<{ ok: boolean; rule?: SpotInstrumentRule | null }>(
+            `/api/spot/bybit-instrument-info?symbol=${encodeURIComponent(cycleCoinA)}`,
+            { token: sessionToken, timeoutMs: 7000 }
+          ).catch(() => null),
+          apiRequest<{ ok: boolean; rule?: SpotInstrumentRule | null }>(
+            `/api/spot/bybit-instrument-info?symbol=${encodeURIComponent(cycleCoinB)}`,
+            { token: sessionToken, timeoutMs: 7000 }
+          ).catch(() => null)
+        ]);
+        if (cancelled) return;
+        const minA = resA?.rule?.minNotional || 0;
+        const minB = resB?.rule?.minNotional || 0;
+        setCycleMinRealUsdt(Math.max(minA, minB));
+      } catch {
+        // ignore transient network check
+      }
+    };
+    void loadCycleMins();
+    return () => {
+      cancelled = true;
+    };
+  }, [isManualSpotView, sessionToken, cycleCoinA, cycleCoinB]);
+
   const handleToggleCycleAutoSpread = () => {
     if (cycleAutoRunning) {
       stopCycleAutoSpread('Cycle Auto Spread arrêté par utilisateur (STOP).', false);
@@ -2775,9 +2829,14 @@ export default function App() {
       setCycleStatusIsError(true);
       return;
     }
-    if (cycleOrderUsdt < 1.05) {
+    if (cycleMinRealUsdt > 0 && spotTotalBalanceUsdt < cycleMinRealUsdt) {
+      setCycleStatusMsg(`Solde insuffisant, il faut ${cycleMinRealUsdt.toFixed(2)} USDT pour ce coin`);
+      setCycleStatusIsError(true);
+      return;
+    }
+    if (cycleMinRealUsdt > 0 && cycleOrderUsdt < cycleMinRealUsdt) {
       setCycleStatusMsg(
-        `Anti-170140 : Montant (${cycleOrderUsdt.toFixed(2)} USDT) < 1.05$. Augmentez votre % ou votre solde Bybit.`
+        `Montant (${cycleOrderUsdt.toFixed(2)} USDT) < Min Réel Bybit: ${cycleMinRealUsdt.toFixed(2)} USDT. Augmentez votre %.`
       );
       setCycleStatusIsError(true);
       return;
@@ -2809,16 +2868,29 @@ export default function App() {
       const effectiveSpotUsdtAmount = Number(
         (selectedSpotPercent !== null ? spotDisplayedMontantUsdt : spotOrderUsdtEquiv).toFixed(4)
       );
-      const minRequiredUsdt = Math.max(1.05, spotMinInvestUsdt);
+      const minRequiredUsdt = spotMinNotionalUsdt;
 
       if (side === 'BUY') {
-        if (effectiveSpotUsdtAmount < 1.05 || effectiveSpotUsdtAmount < minRequiredUsdt) {
-          const msg = `Montant trop petit. Min pour ${sym}/USDT = ${minRequiredUsdt.toFixed(2)} USDT. Augmente ton %.`;
+        if (minRequiredUsdt <= 0) {
+          const msg = `Chargement du Min Réel Bybit pour ${sym}/USDT... Réessayez dans 1 seconde.`;
+          setSpotUnavailableNotice(msg);
+          showToast(msg);
+          void refreshBybitSpotData(false);
+          return false;
+        }
+        if (spotTotalBalanceUsdt < minRequiredUsdt) {
+          const msg = `Solde insuffisant, il faut ${minRequiredUsdt.toFixed(2)} USDT pour ce coin`;
           setSpotUnavailableNotice(msg);
           showToast(msg);
           return false;
         }
-        if (spotTotalBalanceUsdt <= 0 || effectiveSpotUsdtAmount > spotTotalBalanceUsdt + 1e-6) {
+        if (effectiveSpotUsdtAmount < minRequiredUsdt) {
+          const msg = `Montant trop petit. Min Réel Bybit: ${minRequiredUsdt.toFixed(2)} USDT. Augmente ton %.`;
+          setSpotUnavailableNotice(msg);
+          showToast(msg);
+          return false;
+        }
+        if (effectiveSpotUsdtAmount > spotTotalBalanceUsdt + 1e-6) {
           const msg = `Solde Bybit Spot insuffisant : ${spotTotalBalanceUsdt.toFixed(2)} USDT disponibles.`;
           setSpotUnavailableNotice(msg);
           showToast(msg);
@@ -2903,13 +2975,16 @@ export default function App() {
       // SELL réel Bybit Spot
       const heldValUsdt = bybitSelectedSpotCoinBalance * (spotRealPrice || 0);
       if (bybitSelectedSpotCoinBalance <= 0) {
-        const msg = `Aucun ${sym} disponible dans ton compte Bybit Spot pour SELL.`;
+        const msg =
+          minRequiredUsdt > 0
+            ? `Solde insuffisant, il faut ${minRequiredUsdt.toFixed(2)} USDT pour ce coin`
+            : `Aucun ${sym} disponible dans ton compte Bybit Spot pour SELL.`;
         setSpotUnavailableNotice(msg);
         showToast(msg);
         return false;
       }
-      if (heldValUsdt < 1.05) {
-        const msg = `Anti-170140 : Solde ${sym} (${heldValUsdt.toFixed(2)} USDT) < 1.05$ minimum Bybit.`;
+      if (minRequiredUsdt > 0 && heldValUsdt < minRequiredUsdt) {
+        const msg = `Solde insuffisant, il faut ${minRequiredUsdt.toFixed(2)} USDT pour ce coin`;
         setSpotUnavailableNotice(msg);
         showToast(msg);
         return false;
@@ -3008,7 +3083,7 @@ export default function App() {
       spotOrderUsdtEquiv,
       spotOrderCryptoEquiv,
       spotOrderUnit,
-      spotMinInvestUsdt,
+      spotMinNotionalUsdt,
       spotTotalBalanceUsdt,
       spotInvestPct,
       spotLiveChangePctNow,
@@ -3211,11 +3286,18 @@ export default function App() {
         showToast('Connecte ta clé API Bybit pour trader en réel. Pas de simulation.');
         return;
       }
-      const isSpotMinValid = Number(spotOrderUsdtEquiv.toFixed(4)) >= Math.max(1.05, spotMinInvestUsdt);
       if (side === 'BUY') {
-        if (!isSpotMinValid) {
+        if (spotMinNotionalUsdt <= 0) {
+          showToast(`Chargement du Min Réel Bybit pour ${selectedCoin.symbol}/USDT...`);
+          return;
+        }
+        if (spotTotalBalanceUsdt < spotMinNotionalUsdt) {
+          showToast(`Solde insuffisant, il faut ${spotMinNotionalUsdt.toFixed(2)} USDT pour ce coin`);
+          return;
+        }
+        if (Number(spotOrderUsdtEquiv.toFixed(4)) < spotMinNotionalUsdt) {
           showToast(
-            `Montant trop petit. Min pour ${selectedCoin.symbol}/USDT = ${Math.max(1.05, spotMinInvestUsdt).toFixed(2)} USDT. Augmente ton %.`
+            `Montant trop petit. Min Réel Bybit: ${spotMinNotionalUsdt.toFixed(2)} USDT. Augmente ton %.`
           );
           return;
         }
@@ -7256,7 +7338,10 @@ export default function App() {
                           <div className="space-y-1.5">
                             <div className="flex items-center justify-between text-[10px] font-bold text-purple-300 px-0.5">
                               <span>
-                                Montant ({spotOrderUnit === 'USDT' ? 'USDT' : selectedCoin.symbol}) • <strong className="text-emerald-300">Min : {spotMinInvestUsdt.toFixed(2)} USDT</strong>
+                                Montant ({spotOrderUnit === 'USDT' ? 'USDT' : selectedCoin.symbol}) •{' '}
+                                <strong className="text-emerald-300">
+                                  Min Réel Bybit: {spotMinNotionalUsdt > 0 ? `${spotMinNotionalUsdt.toFixed(2)} USDT` : '...'}
+                                </strong>
                               </span>
                               <span className="font-mono text-emerald-300">
                                 {spotOrderUnit === 'USDT'
@@ -7277,8 +7362,8 @@ export default function App() {
                                   }}
                                   placeholder={
                                     spotOrderUnit === 'USDT'
-                                      ? `Min : ${spotMinInvestUsdt.toFixed(2)} USDT`
-                                      : `Min : ${spotRealPrice > 0 ? floorToBybitStep(spotMinInvestUsdt / spotRealPrice, activeSpotRule?.qtyStep, spotQtyDecimals) : 0} ${selectedCoin.symbol}`
+                                      ? `Min Réel Bybit: ${spotMinNotionalUsdt > 0 ? spotMinNotionalUsdt.toFixed(2) : '...'} USDT`
+                                      : `Min Qté: ${spotMinQtyCeil > 0 ? spotMinQtyCeil : '...'} ${selectedCoin.symbol}`
                                   }
                                   className="w-full px-2.5 py-1.5 rounded-xl bg-[#150D2E] border border-purple-500/40 text-white text-xs font-mono font-bold focus:outline-none focus:border-[#8B5CF6]"
                                 />
@@ -7358,11 +7443,14 @@ export default function App() {
                                 Tu vas investir: {spotDisplayedMontantUsdt.toFixed(2)} USDT sur {selectedCoin.symbol}/USDT à {spotRealPriceText} USDT
                               </div>
                               <div className="pt-1 border-t border-purple-500/20 text-[10px] font-mono space-y-0.5">
-                                <div className="text-purple-100 font-bold">
-                                  Min Réel Bybit pour {selectedCoin.symbol}/USDT: {spotMinNotionalUsdt.toFixed(2)} USDT
+                                <div className="text-emerald-300 font-black">
+                                  Min Réel Bybit: {spotMinNotionalUsdt > 0 ? `${spotMinNotionalUsdt.toFixed(2)} USDT` : 'Chargement...'}
                                 </div>
                                 <div className="text-amber-300 font-bold">
-                                  Min à investir: {spotMinInvestUsdt.toFixed(2)} USDT
+                                  Qté = ceil(Min Réel / Prix) :{' '}
+                                  {spotMinQtyCeil > 0
+                                    ? `${spotMinQtyCeil.toFixed(spotQtyDecimals)} ${selectedCoin.symbol}`
+                                    : '...'}
                                   {activeSpotRule ? (
                                     <span className="text-purple-300 font-normal">
                                       {' '}
@@ -7371,12 +7459,17 @@ export default function App() {
                                   ) : null}
                                 </div>
                               </div>
-                              {(selectedSpotPercent !== null || spotNumericInput > 0) &&
-                                spotDisplayedMontantUsdt < spotMinInvestUsdt && (
-                                  <div className="p-2 rounded-lg bg-rose-500/20 border border-rose-500/60 text-rose-300 text-[10px] font-mono font-bold">
-                                    Montant trop petit. Min pour {selectedCoin.symbol}/USDT = {spotMinInvestUsdt.toFixed(2)} USDT. Augmente ton %.
-                                  </div>
-                                )}
+                              {spotIsBalanceInsufficient ? (
+                                <div className="p-2 rounded-lg bg-rose-500/20 border border-rose-500/60 text-rose-300 text-[10px] font-mono font-black">
+                                  Solde insuffisant, il faut {spotMinNotionalUsdt.toFixed(2)} USDT pour ce coin
+                                </div>
+                              ) : (selectedSpotPercent !== null || spotNumericInput > 0) &&
+                                spotMinNotionalUsdt > 0 &&
+                                spotDisplayedMontantUsdt < spotMinNotionalUsdt ? (
+                                <div className="p-2 rounded-lg bg-rose-500/20 border border-rose-500/60 text-rose-300 text-[10px] font-mono font-bold">
+                                  Montant trop petit. Min Réel Bybit: {spotMinNotionalUsdt.toFixed(2)} USDT. Augmente ton %.
+                                </div>
+                              ) : null}
                             </div>
                           </div>
 
@@ -7386,7 +7479,9 @@ export default function App() {
                               <span>{spotDisplayedMontantUsdt.toFixed(2)} USDT</span>
                             </div>
                             <div className="flex justify-between text-purple-200">
-                              <span>Anti-170140 Min : 1.05$ • Qté :</span>
+                              <span>
+                                Min Réel Bybit: {spotMinNotionalUsdt > 0 ? `${spotMinNotionalUsdt.toFixed(2)} USDT` : '...'} • Qté :
+                              </span>
                               <span>{spotOrderCryptoEquiv.toFixed(spotQtyDecimals)} {selectedCoin.symbol}</span>
                             </div>
                           </div>
@@ -7828,7 +7923,7 @@ export default function App() {
                                 Montant Cycle ({spotInvestPct}%) :
                               </span>
                               <span className="font-black text-emerald-300">
-                                {cycleOrderUsdt.toFixed(2)} USDT (Anti-170140 ≥ 1.05$)
+                                {cycleOrderUsdt.toFixed(2)} USDT (Min Réel Bybit: {cycleMinRealUsdt > 0 ? `${cycleMinRealUsdt.toFixed(2)} USDT` : '...'})
                               </span>
                             </div>
                             {cycleHasValidDirections && cycleSpreadPct >= 1.0 ? (
