@@ -203,10 +203,41 @@ async function fetchBybitServerTimestamp(baseUrl: string, signal: AbortSignal): 
   return Date.now().toString();
 }
 
-function formatBybitQty(val: number, decimals: number): string {
-  if (!Number.isFinite(val) || val <= 0) return '0';
-  return Number(val.toFixed(decimals)).toString();
+function countDecimalsFromStepStr(stepStr?: string): number {
+  const s = String(stepStr || '').trim();
+  if (!s) return 0;
+  if (s.includes('e-') || s.includes('E-')) {
+    const exp = parseInt(s.split(/e-/i)[1] || '0', 10);
+    return Number.isFinite(exp) && exp >= 0 ? Math.min(10, exp) : 0;
+  }
+  const dotIdx = s.indexOf('.');
+  if (dotIdx === -1) return 0;
+  const trimmed = s.slice(dotIdx + 1).replace(/0+$/, '');
+  return Math.min(10, trimmed.length);
 }
+
+function floorToBybitStep(val: number, stepStr?: string, fallbackDecimals = 6): string {
+  if (!Number.isFinite(val) || val <= 0) return '0';
+  const step = parseFloat(String(stepStr || ''));
+  if (Number.isFinite(step) && step > 0) {
+    const dec = countDecimalsFromStepStr(stepStr);
+    const floored = Math.floor(val / step + 1e-9) * step;
+    if (floored <= 0) return '0';
+    return Number(floored.toFixed(dec)).toString();
+  }
+  return Number(val.toFixed(fallbackDecimals)).toString();
+}
+
+function roundPriceToBybitTick(price: number, tickSizeStr?: string): number {
+  if (!Number.isFinite(price) || price <= 0) return 0;
+  const tick = parseFloat(String(tickSizeStr || ''));
+  if (Number.isFinite(tick) && tick > 0) {
+    const dec = countDecimalsFromStepStr(tickSizeStr);
+    return Number((Math.round(price / tick) * tick).toFixed(dec));
+  }
+  return price;
+}
+
 
 export async function checkBybitAdminAssetBalance(assetRaw: string): Promise<{
   connected: boolean;
@@ -320,6 +351,8 @@ export async function placeBybitHedgeOrder(params: {
   side: 'Buy' | 'Sell';
   baseSym: string;
   amount: number; // Buy => USDT quoteCoin, Sell => crypto baseCoin
+  qtyStep?: string;
+  quotePrecision?: string;
 }): Promise<{
   ok: boolean;
   insufficientLiquidity: boolean;
@@ -367,6 +400,8 @@ export async function placeBybitHedgeOrder(params: {
 
     for (const baseUrl of domains) {
       const ts = await fetchBybitServerTimestamp(baseUrl, controller.signal);
+      const quoteStep = params.quotePrecision || '0.01';
+      const baseStep = params.qtyStep || '0.000001';
       const payload = {
         category: 'spot',
         symbol,
@@ -374,8 +409,8 @@ export async function placeBybitHedgeOrder(params: {
         orderType: 'Market',
         qty:
           params.side === 'Buy'
-            ? formatBybitQty(params.amount, 2)
-            : formatBybitQty(params.amount, 6),
+            ? floorToBybitStep(params.amount, quoteStep, 2)
+            : floorToBybitStep(params.amount, baseStep, 6),
         marketUnit: params.side === 'Buy' ? 'quoteCoin' : 'baseCoin'
       };
       const rawBody = JSON.stringify(payload);
@@ -461,7 +496,15 @@ export async function executeBuy(
   adapter: SalomaWalletAdapter,
   clientId: string,
   pairRaw: string,
-  amountUsdtRaw: number
+  amountUsdtRaw: number,
+  instrumentOpts?: {
+    minInvestUsdt?: number;
+    minQty?: number;
+    maxQty?: number;
+    qtyStep?: string;
+    tickSize?: string;
+    quotePrecision?: string;
+  }
 ): Promise<
   | {
       ok: true;
@@ -479,15 +522,23 @@ export async function executeBuy(
   const baseSym = pairRaw.toUpperCase().replace(/\/USDT$/i, '').trim();
   const pair = `${baseSym}/USDT`;
   const amountUsdt = Number(Number(amountUsdtRaw).toFixed(4));
+  const minRequiredUsdt =
+    instrumentOpts?.minInvestUsdt && instrumentOpts.minInvestUsdt > 0
+      ? instrumentOpts.minInvestUsdt
+      : 1;
 
   if (!baseSym || baseSym === 'USDT' || baseSym === 'AR') {
     return { ok: false, error: 'Veuillez sélectionner une paire crypto valide (ex: BTC/USDT).' };
   }
-  if (!Number.isFinite(amountUsdt) || amountUsdt < 1) {
-    return { ok: false, error: 'Montant minimum Spot : 1.00 USDT (Min : 1$).' };
+  if (!Number.isFinite(amountUsdt) || amountUsdt < minRequiredUsdt) {
+    return {
+      ok: false,
+      error: `Montant trop petit. Min pour ${pair} = ${minRequiredUsdt.toFixed(2)} USDT.`
+    };
   }
 
-  const entryPrice = adapter.getSalomaPriceUsd(baseSym);
+  const rawEntryPrice = adapter.getSalomaPriceUsd(baseSym);
+  const entryPrice = roundPriceToBybitTick(rawEntryPrice, instrumentOpts?.tickSize);
   if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
     return { ok: false, liquidityUnavailable: true, error: 'Marché momentanément indisponible' };
   }
@@ -497,7 +548,22 @@ export async function executeBuy(
   const salomaFeePct = adapter.getTradeFeePct() || 0.1;
   const salomaFeeUsdt = Number((amountUsdt * (salomaFeePct / 100)).toFixed(6));
   const totalDebitedUsdt = Number((amountUsdt + salomaFeeUsdt).toFixed(6));
-  const cryptoQty = Number((amountUsdt / entryPrice).toFixed(8));
+  const rawCryptoQty = amountUsdt / entryPrice;
+  const cryptoQty = instrumentOpts?.qtyStep
+    ? Number(floorToBybitStep(rawCryptoQty, instrumentOpts.qtyStep, 8))
+    : Number(rawCryptoQty.toFixed(8));
+  if (instrumentOpts?.minQty && cryptoQty < instrumentOpts.minQty) {
+    return {
+      ok: false,
+      error: `Quantité trop petite (${cryptoQty} < minQty ${instrumentOpts.minQty} ${baseSym}).`
+    };
+  }
+  if (instrumentOpts?.maxQty && instrumentOpts.maxQty > 0 && cryptoQty > instrumentOpts.maxQty) {
+    return {
+      ok: false,
+      error: `Quantité supérieure au maximum Bybit (${instrumentOpts.maxQty} ${baseSym}).`
+    };
+  }
 
   // Étape 1 : Vérifier le solde Portefeuille SALOMA du client
   const clientUsdt = await adapter.getClientUsdtBalance(clientId);
@@ -574,7 +640,9 @@ export async function executeBuy(
   const bybitRes = await placeBybitHedgeOrder({
     side: 'Buy',
     baseSym,
-    amount: amountUsdt
+    amount: amountUsdt,
+    qtyStep: instrumentOpts?.qtyStep,
+    quotePrecision: instrumentOpts?.quotePrecision
   });
 
   if (!bybitRes.ok) {
