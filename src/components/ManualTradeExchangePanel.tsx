@@ -29,8 +29,14 @@ interface ManualTradeExchangePanelProps {
 
 function formatPrice6(price: number): string {
   if (!Number.isFinite(price) || price <= 0) return '0.000000';
-  if (price < 0.01) return price.toFixed(8);
+  if (price < 0.0001) return price.toFixed(8);
   return price.toFixed(6);
+}
+
+function formatPctLive(pct: number): string {
+  if (!Number.isFinite(pct) || pct === 0) return '0.00';
+  if (Math.abs(pct) < 0.01) return pct.toFixed(3);
+  return pct.toFixed(2);
 }
 
 function formatQty8(qty: number): string {
@@ -112,17 +118,17 @@ function PressureBar({ buyPct, sellPct }: { buyPct: number; sellPct: number }) {
     <div className="space-y-0.5 pt-0.5">
       <div className="h-2 w-full rounded-full overflow-hidden bg-[#0D0720] border border-purple-500/30 flex">
         <div
-          className="h-full bg-emerald-500 transition-all duration-300"
+          className="h-full bg-emerald-500"
           style={{ width: `${safeBuy}%` }}
         />
         <div
-          className="h-full bg-rose-500 transition-all duration-300"
+          className="h-full bg-rose-500"
           style={{ width: `${safeSell}%` }}
         />
       </div>
       <div className="flex items-center justify-between text-[8px] font-mono-num font-bold">
-        <span className="text-emerald-400">Bid {safeBuy.toFixed(0)}%</span>
-        <span className="text-rose-400">Ask {safeSell.toFixed(0)}%</span>
+        <span className="text-emerald-400">Acheteurs {safeBuy.toFixed(0)}%</span>
+        <span className="text-rose-400">Vendeurs {safeSell.toFixed(0)}%</span>
       </div>
     </div>
   );
@@ -256,6 +262,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
       ? Number((detectedRealHeld.estUsdt * 0.999).toFixed(4))
       : 0;
   const activeAbSym = hasCoinB && !hasCoinA ? coinB : coinA;
+  const activeAbPrice = hasCoinB && !hasCoinA ? priceB : priceA;
   const activeAbPctLive1m = hasCoinB && !hasCoinA ? pctLive1mB : pctLive1mA;
   const activeAbIsStale = hasCoinB && !hasCoinA ? isPriceStaleB : isPriceStaleA;
   const activeAbBuyPressure = hasCoinB && !hasCoinA ? buyPressureB : buyPressureA;
@@ -415,7 +422,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
               <span className="text-purple-300">Direct Bybit</span>
               <span className="text-emerald-300 font-bold">${formatPrice6(priceVal)}</span>
             </div>
-            {renderLive1mRow(selectedSym, pctLive1m, isStale)}
+            {renderLive1mRow(selectedSym, priceVal, pctLive1m, isStale)}
           </div>
         )}
       </div>
@@ -425,11 +432,15 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
   const renderOrderbookCard = (
     title: string,
     snap: ManualExchangeCoinSnapshot | null,
-    fallbackSym: string
+    fallbackSym: string,
+    liveBid?: number,
+    liveAsk?: number
   ) => {
     const book = snap?.orderbook || null;
     const sym = snap?.symbol || fallbackSym;
     const isOk = Boolean(book && book.isRealLiquid && snap?.volumeOk && snap?.priceConfirmed);
+    const topBid = liveBid && liveBid > 0 ? liveBid : book?.bestBid || 0;
+    const topAsk = liveAsk && liveAsk > 0 ? liveAsk : book?.bestAsk || 0;
 
     return (
       <div className="p-2.5 rounded-xl bg-[#150D2E] border border-purple-500/35 space-y-2 min-w-0">
@@ -447,6 +458,13 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
             {book ? `Spread ${book.spreadPct.toFixed(2)}%` : 'Bybit Live'}
           </span>
         </div>
+
+        {(topBid > 0 || topAsk > 0) && (
+          <div className="flex items-center justify-between text-[9px] font-mono-num px-1.5 py-1 rounded bg-[#0D0720] border border-purple-500/25">
+            <span className="text-emerald-300 font-bold">Bid ${formatPrice6(topBid)}</span>
+            <span className="text-rose-300 font-bold">Ask ${formatPrice6(topAsk)}</span>
+          </div>
+        )}
 
         <div className="flex items-center justify-between text-[9px] font-mono-num px-1.5 py-1 rounded bg-[#100926] border border-purple-500/20">
           <span className={snap?.volumeOk ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
@@ -505,7 +523,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
     );
   };
 
-  const renderLive1mRow = (sym: string, pct: number, isStale: boolean) => {
+  const renderLive1mRow = (sym: string, price: number, pct: number, isStale: boolean) => {
     if (isStale) {
       return (
         <div className="px-1.5 py-0.5 rounded bg-rose-600/35 border border-rose-500 text-rose-100 text-[9px] font-mono-num font-black text-center leading-tight">
@@ -520,8 +538,8 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
           isPos ? 'text-emerald-300' : 'text-rose-300'
         }`}
       >
-        {sym} {pct > 0 ? '+' : ''}
-        {pct.toFixed(2)}% vs USDT - LIVE 0.1s
+        {sym} {formatPrice6(price)} {pct > 0 ? '+' : ''}
+        {formatPctLive(pct)}% vs USDT - LIVE 0.1s
       </div>
     );
   };
@@ -744,7 +762,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                 {pctTantaraA.toFixed(2)}%
               </span>
             </div>
-            {renderLive1mRow(coinA, pctLive1mA, isPriceStaleA)}
+            {renderLive1mRow(coinA, priceA, pctLive1mA, isPriceStaleA)}
           </div>
 
           <div className="p-2 rounded-xl bg-[#150D2E] border border-emerald-500/35 space-y-1.5">
@@ -762,7 +780,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                 {pctTantaraB.toFixed(2)}%
               </span>
             </div>
-            {renderLive1mRow(coinB, pctLive1mB, isPriceStaleB)}
+            {renderLive1mRow(coinB, priceB, pctLive1mB, isPriceStaleB)}
           </div>
         </div>
       </div>
@@ -920,13 +938,13 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                 <span className="font-black text-white">${formatPrice6(lockedAskA || priceA)}</span>
               </div>
               <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
-                <span className="text-purple-300 truncate">% vs USDT</span>
+                <span className="text-purple-300 truncate">24h vs USDT</span>
                 <span className={`font-black ${pctTantaraA >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
                   {pctTantaraA >= 0 ? '+' : ''}
                   {pctTantaraA.toFixed(2)}%
                 </span>
               </div>
-              {renderLive1mRow(coinA, pctLive1mA, isPriceStaleA)}
+              {renderLive1mRow(coinA, priceA, pctLive1mA, isPriceStaleA)}
               <PressureBar buyPct={buyPressureA} sellPct={sellPressureA} />
             </div>
             <button
@@ -962,7 +980,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                     : 'A / B → USDT'}
                 </span>
               </div>
-              {renderLive1mRow(activeAbSym, activeAbPctLive1m, activeAbIsStale)}
+              {renderLive1mRow(activeAbSym, activeAbPrice, activeAbPctLive1m, activeAbIsStale)}
               <PressureBar buyPct={activeAbBuyPressure} sellPct={activeAbSellPressure} />
             </div>
             <button
@@ -1000,13 +1018,13 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                 <span className="font-black text-white">${formatPrice6(lockedAskB || priceB)}</span>
               </div>
               <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
-                <span className="text-purple-300 truncate">% vs USDT</span>
+                <span className="text-purple-300 truncate">24h vs USDT</span>
                 <span className={`font-black ${pctTantaraB >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
                   {pctTantaraB >= 0 ? '+' : ''}
                   {pctTantaraB.toFixed(2)}%
                 </span>
               </div>
-              {renderLive1mRow(coinB, pctLive1mB, isPriceStaleB)}
+              {renderLive1mRow(coinB, priceB, pctLive1mB, isPriceStaleB)}
               <PressureBar buyPct={buyPressureB} sellPct={sellPressureB} />
             </div>
             <button
@@ -1065,8 +1083,8 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
           </span>
         </div>
         <div className="grid grid-cols-2 gap-2">
-          {renderOrderbookCard('Coin A', coinASnapshot, coinA)}
-          {renderOrderbookCard('Coin B', coinBSnapshot, coinB)}
+          {renderOrderbookCard('Coin A', coinASnapshot, coinA, liveTickA?.bestBid, liveTickA?.bestAsk)}
+          {renderOrderbookCard('Coin B', coinBSnapshot, coinB, liveTickB?.bestBid, liveTickB?.bestAsk)}
         </div>
       </div>
 

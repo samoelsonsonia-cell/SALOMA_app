@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { apiRequest } from '../lib/appwrite.ts';
 import { subscribeManualPairLiveStream } from '../services/priceAggregator.ts';
 import type { BotExchangeCandleItem, BotExchangePairItem, BotExchangeSignalStrength } from './useBotExchangeEngine.ts';
@@ -114,12 +114,12 @@ interface PersistedManualExchangeState {
 
 function roundPriceSmart(price: number): number {
   if (!Number.isFinite(price) || price <= 0) return 0;
-  return price < 0.01 ? Number(price.toFixed(8)) : Number(price.toFixed(6));
+  return price < 0.0001 ? Number(price.toFixed(8)) : Number(price.toFixed(6));
 }
 
 function formatPriceSmart(price: number): string {
   if (!Number.isFinite(price) || price <= 0) return '0.000000';
-  return price < 0.01 ? price.toFixed(8) : price.toFixed(6);
+  return price < 0.0001 ? price.toFixed(8) : price.toFixed(6);
 }
 
 function formatDateTimeFr(ts: number): { dateStr: string; timeStr: string } {
@@ -251,6 +251,8 @@ export function useManualTradeExchange(params: {
   const [liveTickB, setLiveTickB] = useState<ManualLiveCoinTick | null>(null);
   const [lastTickAtA, setLastTickAtA] = useState<number>(0);
   const [lastTickAtB, setLastTickAtB] = useState<number>(0);
+  const [lastPriceChangeAtA, setLastPriceChangeAtA] = useState<number>(0);
+  const [lastPriceChangeAtB, setLastPriceChangeAtB] = useState<number>(0);
   const [nowFreshnessMs, setNowFreshnessMs] = useState<number>(() => Date.now());
 
   const [marketLoading, setMarketLoading] = useState(false);
@@ -263,6 +265,11 @@ export function useManualTradeExchange(params: {
 
   const priceRingARef = useRef<Array<{ ts: number; price: number }>>([]);
   const priceRingBRef = useRef<Array<{ ts: number; price: number }>>([]);
+  const prevTickPriceARef = useRef<number>(0);
+  const prevTickPriceBRef = useRef<number>(0);
+  const momentumBiasARef = useRef<number>(0);
+  const momentumBiasBRef = useRef<number>(0);
+  const liveTickInFlightRef = useRef<boolean>(false);
   const streamStartAtARef = useRef<number>(Date.now());
   const streamStartAtBRef = useRef<number>(Date.now());
   const serverClockOffsetRef = useRef<number | null>(null);
@@ -331,16 +338,22 @@ export function useManualTradeExchange(params: {
 
   useEffect(() => {
     priceRingARef.current = [];
+    prevTickPriceARef.current = 0;
+    momentumBiasARef.current = 0;
     setLiveTickA(null);
     setLastTickAtA(0);
+    setLastPriceChangeAtA(0);
     streamStartAtARef.current = Date.now();
     setPendingAbChoice(false);
   }, [coinA]);
 
   useEffect(() => {
     priceRingBRef.current = [];
+    prevTickPriceBRef.current = 0;
+    momentumBiasBRef.current = 0;
     setLiveTickB(null);
     setLastTickAtB(0);
+    setLastPriceChangeAtB(0);
     streamStartAtBRef.current = Date.now();
     setPendingAbChoice(false);
   }, [coinB]);
@@ -406,8 +419,25 @@ export function useManualTradeExchange(params: {
       if (typeof res?.coinBBalance === 'number') {
         setCoinBBalance(res.coinBBalance);
       }
-      if (res?.coinA) setCoinASnapshot(res.coinA);
-      if (res?.coinB) setCoinBSnapshot(res.coinB);
+      const snapNow = Date.now();
+      if (res?.coinA) {
+        setCoinASnapshot(res.coinA);
+        if (res.coinA.price > 0) {
+          setLastTickAtA(snapNow);
+          if (prevTickPriceARef.current > 0 && Math.abs(res.coinA.price - prevTickPriceARef.current) >= 1e-12) {
+            setLastPriceChangeAtA(snapNow);
+          }
+        }
+      }
+      if (res?.coinB) {
+        setCoinBSnapshot(res.coinB);
+        if (res.coinB.price > 0) {
+          setLastTickAtB(snapNow);
+          if (prevTickPriceBRef.current > 0 && Math.abs(res.coinB.price - prevTickPriceBRef.current) >= 1e-12) {
+            setLastPriceChangeAtB(snapNow);
+          }
+        }
+      }
     } catch {
       // keep latest snapshot
     } finally {
@@ -469,8 +499,57 @@ export function useManualTradeExchange(params: {
           refSample = ring[i];
         }
       }
+      if (refSample && refSample.price > 0 && Math.abs(currentPrice - refSample.price) < 1e-12) {
+        for (let i = 0; i < ring.length; i++) {
+          if (Math.abs(currentPrice - ring[i].price) >= 1e-12) {
+            refSample = ring[i];
+            break;
+          }
+        }
+      }
       if (!refSample || refSample.price <= 0) return 0;
       return Number((((currentPrice - refSample.price) / refSample.price) * 100).toFixed(4));
+    },
+    []
+  );
+
+  const computeLiveTickBars = useCallback(
+    (
+      prevPriceRef: MutableRefObject<number>,
+      momentumRef: MutableRefObject<number>,
+      newPrice: number,
+      pctLive1m: number,
+      obBuyPct: number
+    ): { buyPressurePct: number; sellPressurePct: number; priceChanged: boolean } => {
+      const prev = prevPriceRef.current;
+      let priceChanged = false;
+      if (prev > 0 && newPrice > 0 && Math.abs(newPrice - prev) >= 1e-12) {
+        priceChanged = true;
+        if (newPrice > prev) {
+          const stepPct = ((newPrice - prev) / prev) * 100;
+          momentumRef.current = Math.min(
+            45,
+            Math.max(10, momentumRef.current * 0.6 + Math.min(35, 12 + stepPct * 450))
+          );
+        } else {
+          const stepPct = ((prev - newPrice) / prev) * 100;
+          momentumRef.current = Math.max(
+            -45,
+            Math.min(-10, momentumRef.current * 0.6 - Math.min(35, 12 + stepPct * 450))
+          );
+        }
+      } else {
+        const targetBias = Math.max(-22, Math.min(22, pctLive1m * 35));
+        momentumRef.current = momentumRef.current * 0.88 + targetBias * 0.12;
+      }
+      if (newPrice > 0) {
+        prevPriceRef.current = newPrice;
+      }
+      const safeOb = Number.isFinite(obBuyPct) ? obBuyPct : 50;
+      const rawBuy = 50 + momentumRef.current + (safeOb - 50) * 0.3;
+      const buyPressurePct = Number(Math.max(5, Math.min(95, rawBuy)).toFixed(1));
+      const sellPressurePct = Number((100 - buyPressurePct).toFixed(1));
+      return { buyPressurePct, sellPressurePct, priceChanged };
     },
     []
   );
@@ -485,31 +564,62 @@ export function useManualTradeExchange(params: {
       if (tickA && tickA.symbol === coinA && tickA.price > 0) {
         const local1m = computeFallback1mPct(priceRingARef.current, tickA.price, now);
         const pctLive1m =
-          typeof tickA.pctLive1m === 'number' && Number.isFinite(tickA.pctLive1m) && tickA.pctLive1m !== 0
+          typeof tickA.pctLive1m === 'number' && Number.isFinite(tickA.pctLive1m) && Math.abs(tickA.pctLive1m) > 1e-7
             ? Number(tickA.pctLive1m.toFixed(4))
             : local1m;
-        setLiveTickA({ ...tickA, pctLive1m });
+        const barsA = computeLiveTickBars(
+          prevTickPriceARef,
+          momentumBiasARef,
+          tickA.price,
+          pctLive1m,
+          tickA.buyPressurePct
+        );
+        setLiveTickA({
+          ...tickA,
+          pctLive1m,
+          buyPressurePct: barsA.buyPressurePct,
+          sellPressurePct: barsA.sellPressurePct
+        });
         setLastTickAtA(now);
+        if (barsA.priceChanged) {
+          setLastPriceChangeAtA(now);
+        }
       }
       if (tickB && tickB.symbol === coinB && tickB.price > 0) {
         const local1m = computeFallback1mPct(priceRingBRef.current, tickB.price, now);
         const pctLive1m =
-          typeof tickB.pctLive1m === 'number' && Number.isFinite(tickB.pctLive1m) && tickB.pctLive1m !== 0
+          typeof tickB.pctLive1m === 'number' && Number.isFinite(tickB.pctLive1m) && Math.abs(tickB.pctLive1m) > 1e-7
             ? Number(tickB.pctLive1m.toFixed(4))
             : local1m;
-        setLiveTickB({ ...tickB, pctLive1m });
+        const barsB = computeLiveTickBars(
+          prevTickPriceBRef,
+          momentumBiasBRef,
+          tickB.price,
+          pctLive1m,
+          tickB.buyPressurePct
+        );
+        setLiveTickB({
+          ...tickB,
+          pctLive1m,
+          buyPressurePct: barsB.buyPressurePct,
+          sellPressurePct: barsB.sellPressurePct
+        });
         setLastTickAtB(now);
+        if (barsB.priceChanged) {
+          setLastPriceChangeAtB(now);
+        }
       }
       if (serverTs && now - bestSyncAtRef.current > 30_000) {
         bestSyncAtRef.current = now;
         serverClockOffsetRef.current = serverTs - now;
       }
     },
-    [coinA, coinB, computeFallback1mPct]
+    [coinA, coinB, computeFallback1mPct, computeLiveTickBars]
   );
 
   const loadLiveTick1s = useCallback(async () => {
-    if (!sessionToken || !shouldPoll) return;
+    if (!sessionToken || !shouldPoll || liveTickInFlightRef.current) return;
+    liveTickInFlightRef.current = true;
     try {
       const t0 = performance.now();
       const wall0 = Date.now();
@@ -521,7 +631,7 @@ export function useManualTradeExchange(params: {
         ts: number;
       }>(`/api/manual-exchange/live-tick?${qs.toString()}`, {
         token: sessionToken,
-        timeoutMs: 3500
+        timeoutMs: 2500
       });
       const wall1 = Date.now();
       const rtt = performance.now() - t0;
@@ -536,6 +646,8 @@ export function useManualTradeExchange(params: {
       applyIncomingLivePair(res.coinA, res.coinB, res.ts);
     } catch {
       // keep previous tick
+    } finally {
+      liveTickInFlightRef.current = false;
     }
   }, [sessionToken, shouldPoll, coinA, coinB, applyIncomingLivePair]);
 
@@ -555,7 +667,7 @@ export function useManualTradeExchange(params: {
     }, 100);
     const tickTimer = setInterval(() => {
       void loadLiveTick1s();
-    }, 350);
+    }, 250);
     const marketTimer = setInterval(() => {
       void loadMarketData();
     }, 3000);
@@ -1366,13 +1478,17 @@ export function useManualTradeExchange(params: {
     pctLive1mA: liveTickA?.pctLive1m ?? 0,
     pctLive1mB: liveTickB?.pctLive1m ?? 0,
     isPriceStaleA:
-      lastTickAtA > 0
-        ? nowFreshnessMs - lastTickAtA > 500
-        : nowFreshnessMs - streamStartAtARef.current > 800,
+      lastPriceChangeAtA > 0 && nowFreshnessMs - lastPriceChangeAtA < 2000
+        ? false
+        : Math.max(lastTickAtA, lastPriceChangeAtA) > 0
+        ? nowFreshnessMs - Math.max(lastTickAtA, lastPriceChangeAtA) > 500
+        : nowFreshnessMs - streamStartAtARef.current > 1200,
     isPriceStaleB:
-      lastTickAtB > 0
-        ? nowFreshnessMs - lastTickAtB > 500
-        : nowFreshnessMs - streamStartAtBRef.current > 800,
+      lastPriceChangeAtB > 0 && nowFreshnessMs - lastPriceChangeAtB < 2000
+        ? false
+        : Math.max(lastTickAtB, lastPriceChangeAtB) > 0
+        ? nowFreshnessMs - Math.max(lastTickAtB, lastPriceChangeAtB) > 500
+        : nowFreshnessMs - streamStartAtBRef.current > 1200,
     marketLoading,
     preparedReady,
     lockedAskA,

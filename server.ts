@@ -2289,7 +2289,10 @@ interface BybitSpotOrderbookPressure {
 const bybitSpotAllTickers = new Map<string, BybitSpotLiveTickerEntry>();
 const bybitSpotOrderbookStore = new Map<string, BybitSpotOrderbookPressure>();
 const bybitSpotPriceRing1m = new Map<string, Array<{ ts: number; price: number }>>();
-const bybitSpotSeeded1m = new Map<string, { ts: number; price: number }>();
+const bybitSpotSeeded1m = new Map<
+  string,
+  { ts: number; price: number; start0: number; open0: number; close0: number; open1: number; close1: number; open2: number }
+>();
 const bybitSpot1mSeedInFlight = new Set<string>();
 const subscribedBybitSpotTickers = new Set<string>();
 const subscribedBybitSpotOrderbooks = new Set<string>();
@@ -2335,26 +2338,52 @@ async function seedBybitSpot1mBaseline(symRaw: string) {
   const sym = symRaw.toUpperCase().replace(/[^A-Z0-9]/g, '').trim();
   if (!sym || sym === 'USDT' || bybitSpot1mSeedInFlight.has(sym)) return;
   const existing = bybitSpotSeeded1m.get(sym);
-  if (existing && Date.now() - existing.ts < 55_000) return;
+  if (existing && Date.now() - existing.ts < 12_000) return;
   bybitSpot1mSeedInFlight.add(sym);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3000);
+  const timer = setTimeout(() => controller.abort(), 2800);
   try {
-    const r = await fetch(
-      `https://api.bybit.com/v5/market/kline?category=spot&symbol=${encodeURIComponent(sym)}USDT&interval=1&limit=2`,
-      { headers: { Accept: 'application/json' }, signal: controller.signal }
-    );
-    if (r.ok) {
-      const j = (await r.json()) as {
-        retCode?: number;
-        result?: { list?: Array<[string, string, string, string, string]> };
-      };
-      const rows = j?.retCode === 0 && Array.isArray(j?.result?.list) ? j.result.list : [];
-      // rows[0] = current minute candle (open = price at start of current minute or rows[1][1] = open 1m ago)
-      const candle1m = rows[1] || rows[0];
-      const refOpen = candle1m ? parseFloat(candle1m[1]) || parseFloat(candle1m[4]) || 0 : 0;
-      if (refOpen > 0) {
-        bybitSpotSeeded1m.set(sym, { ts: Date.now(), price: refOpen });
+    const domains = ['https://api.bybit.com', 'https://api.bytick.com'];
+    for (const baseUrl of domains) {
+      try {
+        const r = await fetch(
+          `${baseUrl}/v5/market/kline?category=spot&symbol=${encodeURIComponent(sym)}USDT&interval=1&limit=3`,
+          { headers: { Accept: 'application/json' }, signal: controller.signal }
+        );
+        if (!r.ok) continue;
+        const j = (await r.json()) as {
+          retCode?: number;
+          result?: { list?: Array<[string, string, string, string, string]> };
+        };
+        const rows = j?.retCode === 0 && Array.isArray(j?.result?.list) ? j.result.list : [];
+        if (rows.length === 0) continue;
+        const row0 = rows[0];
+        const row1 = rows[1] || rows[0];
+        const row2 = rows[2] || row1;
+        const start0 = Number(row0[0]) || Date.now();
+        const open0 = parseFloat(row0[1]) || parseFloat(row0[4]) || 0;
+        const close0 = parseFloat(row0[4]) || open0;
+        const open1 = parseFloat(row1[1]) || parseFloat(row1[4]) || open0;
+        const close1 = parseFloat(row1[4]) || open0;
+        const open2 = parseFloat(row2[1]) || open1;
+        const now = Date.now();
+        const elapsed = Math.max(0, Math.min(1, (now - start0) / 60_000));
+        const ref60 = open1 > 0 && close1 > 0 ? open1 + (close1 - open1) * elapsed : open1;
+        if (ref60 > 0) {
+          bybitSpotSeeded1m.set(sym, {
+            ts: now,
+            price: ref60,
+            start0,
+            open0,
+            close0,
+            open1,
+            close1,
+            open2
+          });
+        }
+        break;
+      } catch {
+        // try mirror domain
       }
     }
   } catch {
@@ -2365,29 +2394,64 @@ async function seedBybitSpot1mBaseline(symRaw: string) {
   }
 }
 
+function getInterpolatedSeed60sPrice(
+  seeded: { ts: number; price: number; start0: number; open0: number; close0: number; open1: number; close1: number; open2: number },
+  now: number
+): number {
+  const sinceStart0 = now - seeded.start0;
+  if (sinceStart0 >= 0 && sinceStart0 <= 60_000) {
+    const frac = sinceStart0 / 60_000;
+    return seeded.open1 + (seeded.close1 - seeded.open1) * frac;
+  }
+  if (sinceStart0 > 60_000 && sinceStart0 <= 120_000) {
+    const frac = (sinceStart0 - 60_000) / 60_000;
+    return seeded.open0 + (seeded.close0 - seeded.open0) * frac;
+  }
+  return seeded.price;
+}
+
 function computeBybitLive1mPct(symRaw: string, currentPrice: number): number {
   if (!Number.isFinite(currentPrice) || currentPrice <= 0) return 0;
   const sym = symRaw.toUpperCase().replace(/USDT$/i, '').trim();
   const now = Date.now();
   const ring = bybitSpotPriceRing1m.get(sym);
   let refPrice = 0;
+
   if (ring && ring.length > 0 && now - ring[0].ts >= 58_000) {
+    const targetTs = now - 60_000;
     let refSample = ring[0];
-    for (let i = ring.length - 1; i >= 0; i--) {
-      if (now - ring[i].ts >= 59_500) {
+    let bestDiff = Math.abs(ring[0].ts - targetTs);
+    for (let i = 1; i < ring.length; i++) {
+      const diff = Math.abs(ring[i].ts - targetTs);
+      if (diff <= bestDiff) {
+        bestDiff = diff;
         refSample = ring[i];
-        break;
       }
     }
     refPrice = refSample.price;
   } else {
     const seeded = bybitSpotSeeded1m.get(sym);
     if (seeded && seeded.price > 0) {
-      refPrice = seeded.price;
+      refPrice = getInterpolatedSeed60sPrice(seeded, now);
     } else if (ring && ring.length > 0) {
       refPrice = ring[0].price;
     }
   }
+
+  // Anti-self-comparison guard: if interpolated baseline happens to equal currentPrice while real ticks show movement, use earliest ring tick
+  if (refPrice > 0 && Math.abs(currentPrice - refPrice) < 1e-12) {
+    if (ring && ring.length > 0 && Math.abs(currentPrice - ring[0].price) >= 1e-12) {
+      refPrice = ring[0].price;
+    } else {
+      const seeded = bybitSpotSeeded1m.get(sym);
+      if (seeded && seeded.open1 > 0 && Math.abs(currentPrice - seeded.open1) >= 1e-12) {
+        refPrice = seeded.open1;
+      } else if (seeded && seeded.open2 > 0 && Math.abs(currentPrice - seeded.open2) >= 1e-12) {
+        refPrice = seeded.open2;
+      }
+    }
+  }
+
   if (refPrice <= 0) return 0;
   return Number((((currentPrice - refPrice) / refPrice) * 100).toFixed(4));
 }
@@ -2753,6 +2817,8 @@ function startSpotLiveBroadcastLoop() {
         }
       }
       if (sub.manualCoinA && sub.manualCoinB) {
+        void seedBybitSpot1mBaseline(sub.manualCoinA);
+        void seedBybitSpot1mBaseline(sub.manualCoinB);
         const cA = buildManualCoinLiveTick(sub.manualCoinA);
         const cB = buildManualCoinLiveTick(sub.manualCoinB);
         const mKey = `${cA.symbol}:${cA.price}:${cA.pctLive1m}:${cA.bestBid}:${cA.bestAsk}:${cA.buyPressurePct}|${cB.symbol}:${cB.price}:${cB.pctLive1m}:${cB.bestBid}:${cB.bestAsk}:${cB.buyPressurePct}`;
@@ -2873,7 +2939,10 @@ function startExchangeWebSockets() {
                 updatedAt: Date.now()
               });
               bybitSpotPriceFallbackMap.set(sym, effectiveLast);
-              recordBybitSpot1mSample(sym, effectiveLast);
+              const obForSample = bybitSpotOrderbookStore.get(sym);
+              if (!obForSample || obForSample.bestBid <= 0 || obForSample.bestAsk <= 0) {
+                recordBybitSpot1mSample(sym, effectiveLast);
+              }
               dirtySpotBatchSymbols.add(sym);
 
               applyExternalTickerUpdate('bybit', sym, {
@@ -12802,8 +12871,15 @@ export function createSalomaApiApp() {
         };
       };
 
-      void seedBybitSpot1mBaseline(coinASym);
-      void seedBybitSpot1mBaseline(coinBSym);
+      if (!bybitSpotSeeded1m.has(coinASym) || !bybitSpotSeeded1m.has(coinBSym)) {
+        await Promise.race([
+          Promise.all([seedBybitSpot1mBaseline(coinASym), seedBybitSpot1mBaseline(coinBSym)]),
+          new Promise(resolve => setTimeout(resolve, 800))
+        ]);
+      } else {
+        void seedBybitSpot1mBaseline(coinASym);
+        void seedBybitSpot1mBaseline(coinBSym);
+      }
 
       const wsSnapA = snapFromWs(coinASym);
       const wsSnapB = snapFromWs(coinBSym);
