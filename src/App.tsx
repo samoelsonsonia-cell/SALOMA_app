@@ -2003,7 +2003,7 @@ export default function App() {
   // --- TRADING STATE & ACTIONS (APPWRITE) ---
   const LEVERAGE_PRESETS = [1, 5, 10, 25, 50, 100] as const;
   const [tradeStrategyChoice, setTradeStrategyChoice] = useState<'MANUEL' | 'BOT'>('MANUEL');
-  const [tradingModeType, setTradingModeType] = useState<'SPOT' | 'LEVIER' | 'ECHANGE'>('LEVIER');
+  const [tradingModeType, setTradingModeType] = useState<'SPOT' | 'LEVIER' | 'ECHANGE'>('ECHANGE');
   const [selectedTimeframe, setSelectedTimeframe] = useState<'1m' | '5m' | '15m' | '1h' | '4h' | '1D'>('1m');
   const [leverageInput, setLeverageInput] = useState<string>('5');
   const [tradeAmountCurrency, setTradeAmountCurrency] = useState<string>('ARIARY');

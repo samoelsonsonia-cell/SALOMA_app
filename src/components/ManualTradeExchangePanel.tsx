@@ -143,10 +143,10 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
     setCandleInterval,
     investPct,
     investPctInput,
-    exactOneDollarMode,
+    exactFiveDollarMode,
     updateInvestPct,
     finalizeInvestPctInput,
-    selectMinOneDollar,
+    selectMinFiveDollar,
     bybitConnected,
     bybitUsdtBalance,
     bybitCapitalAr,
@@ -154,7 +154,14 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
     investUsdt,
     cyclePhase,
     holding,
-    heldAssetBalance,
+    holdingA,
+    holdingB,
+    hasCoinA,
+    hasCoinB,
+    pendingAbChoice,
+    cancelPendingAbChoice,
+    coinABalance,
+    coinBBalance,
     detectedRealHeld,
     liveHoldingMetrics,
     coinASnapshot,
@@ -172,7 +179,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
     stopLossTriggeredAt,
     history,
     executeBuyCoinA,
-    executeExchangeToB,
+    executeBuyCoinB,
     executeAbToUsdt,
     clearHistory,
     dismissStopLossBlock,
@@ -181,6 +188,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
 
   const [searchA, setSearchA] = useState('');
   const [searchB, setSearchB] = useState('');
+  const [filterBOpen, setFilterBOpen] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
 
   const tradeFrameRef = useRef<HTMLDivElement | null>(null);
@@ -191,11 +199,17 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
     return pairs.filter(p => p.symbol.includes(q) || p.pair.includes(q)).slice(0, 40);
   }, [pairs, searchA]);
 
+  // FILTRE CHOIX COIN B : toujours Coin B vs USDT, trié du plus bas au plus haut (-24%, -13%, -5%, +3%)
   const filteredPairsB = useMemo(() => {
     const q = searchB.trim().toUpperCase();
-    if (!q) return [];
-    return pairs.filter(p => p.symbol.includes(q) || p.pair.includes(q)).slice(0, 40);
-  }, [pairs, searchB]);
+    const sorted = [...pairs]
+      .filter(p => p.symbol !== coinA && p.symbol !== 'USDT')
+      .sort((a, b) => a.change24hPct - b.change24hPct);
+    if (!q) {
+      return filterBOpen ? sorted : [];
+    }
+    return sorted.filter(p => p.symbol.includes(q) || p.pair.includes(q));
+  }, [pairs, searchB, filterBOpen, coinA]);
 
   const tickerA = useMemo(() => pairs.find(p => p.symbol === coinA), [pairs, coinA]);
   const tickerB = useMemo(() => pairs.find(p => p.symbol === coinB), [pairs, coinB]);
@@ -225,25 +239,23 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
   const sellPressureB = 100 - buyPressureB;
 
   const estCoinAQty = priceA > 0 ? investUsdt / priceA : 0;
-  const estUsdtValueA = holding
-    ? liveHoldingMetrics?.estimatedValueUsdt || holding.currentAmountUsdt
-    : detectedRealHeld
-    ? Number((detectedRealHeld.estUsdt * 0.999).toFixed(4))
-    : Number((investUsdt * 0.999).toFixed(4));
-  const estCoinBQtyFromA =
-    priceB > 0
-      ? (holding ? liveHoldingMetrics?.estimatedValueUsdt || holding.currentAmountUsdt : investUsdt) / priceB
+  const estCoinBQty = priceB > 0 ? investUsdt / priceB : 0;
+  const estUsdtValueActive =
+    hasCoinA && !hasCoinB
+      ? Number(((coinABalance > 0 ? coinABalance : holdingA?.qty || 0) * priceA * 0.999).toFixed(4))
+      : hasCoinB && !hasCoinA
+      ? Number(((coinBBalance > 0 ? coinBBalance : holdingB?.qty || 0) * priceB * 0.999).toFixed(4))
+      : detectedRealHeld
+      ? Number((detectedRealHeld.estUsdt * 0.999).toFixed(4))
       : 0;
-  const isHoldingBActive = cyclePhase === 'HOLDING_B' || detectedRealHeld?.leg === 'B';
-  const isHoldingAActive = cyclePhase === 'HOLDING_A' || detectedRealHeld?.leg === 'A';
-  const activeAbPctAnkehitriny = isHoldingBActive ? pctAnkehitrinyB : pctAnkehitrinyA;
-  const activeAbBuyPressure = isHoldingBActive ? buyPressureB : buyPressureA;
-  const activeAbSellPressure = isHoldingBActive ? sellPressureB : sellPressureA;
+  const activeAbPctAnkehitriny = hasCoinB && !hasCoinA ? pctAnkehitrinyB : pctAnkehitrinyA;
+  const activeAbBuyPressure = hasCoinB && !hasCoinA ? buyPressureB : buyPressureA;
+  const activeAbSellPressure = hasCoinB && !hasCoinA ? sellPressureB : sellPressureA;
 
-  // Bouton BUY clickable tant que le cycle est en USDT (validation claire au clic si < 1$)
-  const buyDisabled = cyclePhase !== 'USDT' || Boolean(stopLossTriggeredAt) || Boolean(submittingAction);
-  const abToUsdtDisabled = Boolean(submittingAction) || (!holding && !detectedRealHeld);
-  const exchangeABDisabled = cyclePhase !== 'HOLDING_A' || Boolean(stopLossTriggeredAt) || Boolean(submittingAction);
+  // Manuel : BUY Coin A et BUY Coin B achètent avec USDT sans jamais bloquer ni convertir seul
+  const buyADisabled = Boolean(submittingAction);
+  const buyBDisabled = Boolean(submittingAction);
+  const abToUsdtDisabled = Boolean(submittingAction) || (!hasCoinA && !hasCoinB);
 
   const renderCompactPairSelector = (
     title: string,
@@ -255,34 +267,56 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
     onSearchChange: (v: string) => void,
     matches: BotExchangePairItem[],
     accentBorder: string,
-    otherSym: string
+    otherSym: string,
+    isCoinBFilter?: boolean
   ) => {
     const isSearching = searchVal.trim().length > 0;
+    const showDropdownList = isCoinBFilter ? filterBOpen || isSearching : isSearching;
     const isUp = pctTantara >= 0;
 
     return (
       <div className={`p-2.5 rounded-xl bg-[#150D2E] border ${accentBorder} space-y-2 min-w-0 relative`}>
         <div className="flex items-center justify-between gap-1">
           <span className="text-[10px] font-black text-purple-200 truncate">{title}</span>
-          <span className="text-[9px] font-mono-num text-purple-300">
-            {pairs.length || 381} Spot
-          </span>
+          {isCoinBFilter ? (
+            <button
+              type="button"
+              onClick={() => setFilterBOpen(prev => !prev)}
+              className={`px-1.5 py-0.5 rounded text-[9px] font-mono-num font-black border transition ${
+                filterBOpen
+                  ? 'bg-[#7C3AED] border-purple-300 text-white'
+                  : 'bg-[#0D0720] border-emerald-400/50 text-emerald-300 hover:bg-emerald-500/20'
+              }`}
+            >
+              {filterBOpen ? 'Fermer Filtre' : 'FILTRE % vs USDT'}
+            </button>
+          ) : (
+            <span className="text-[9px] font-mono-num text-purple-300">
+              {pairs.length || 381} Spot
+            </span>
+          )}
         </div>
 
-        {/* Barre de recherche : la liste apparaît UNIQUEMENT quand l'utilisateur tape */}
+        {/* Barre de recherche */}
         <div className="relative">
           <Search className="w-3.5 h-3.5 text-purple-300 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
             value={searchVal}
+            onFocus={() => {
+              if (isCoinBFilter) setFilterBOpen(true);
+            }}
             onChange={e => onSearchChange(e.target.value)}
-            placeholder={`Recherche ${title}...`}
+            placeholder={isCoinBFilter ? 'Filtre Coin B vs USDT...' : `Recherche ${title}...`}
             className="w-full pl-7 pr-6 py-1.5 rounded-lg bg-[#0D0720] border border-purple-500/40 text-white text-[11px] font-bold placeholder:text-purple-400/60 focus:outline-none focus:border-emerald-400"
           />
-          {isSearching && (
+          {(isSearching || (isCoinBFilter && filterBOpen)) && (
             <button
               type="button"
-              onClick={() => onSearchChange('')}
+              onClick={() => {
+                onSearchChange('');
+                if (isCoinBFilter) setFilterBOpen(false);
+              }}
               aria-label="Fermer recherche"
               className="absolute right-1.5 top-1/2 -translate-y-1/2 text-purple-300 hover:text-white"
             >
@@ -291,8 +325,13 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
           )}
         </div>
 
-        {isSearching ? (
-          <div className="max-h-40 overflow-y-auto space-y-1 rounded-lg bg-[#0D0720] p-1 border border-purple-500/40">
+        {showDropdownList ? (
+          <div className="max-h-44 overflow-y-auto space-y-1 rounded-lg bg-[#0D0720] p-1 border border-purple-500/40">
+            {isCoinBFilter && (
+              <div className="px-1.5 py-0.5 text-[9px] font-mono-num text-purple-300 border-b border-purple-500/25">
+                Trié du plus bas au plus haut (% vs USDT)
+              </div>
+            )}
             {pairsLoading && matches.length === 0 ? (
               <div className="text-[10px] text-purple-300 text-center py-2">Chargement...</div>
             ) : matches.length === 0 ? (
@@ -309,6 +348,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                     onClick={() => {
                       onSelect(p.symbol);
                       onSearchChange('');
+                      if (isCoinBFilter) setFilterBOpen(false);
                     }}
                     className={`w-full px-2 py-1.5 rounded-md text-left flex items-center justify-between gap-1 text-[10px] transition ${
                       isSameAsOther
@@ -316,13 +356,28 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                         : 'bg-[#150D2E] hover:bg-[#7C3AED]/40 text-white border border-purple-500/20'
                     }`}
                   >
-                    <span className="font-mono-num font-black truncate">{p.symbol}/USDT</span>
+                    <span className="font-mono-num font-black truncate">
+                      {isCoinBFilter ? (
+                        <>
+                          {p.symbol}{' '}
+                          <span className={up ? 'text-emerald-300' : 'text-rose-300'}>
+                            {up ? '+' : ''}
+                            {p.change24hPct.toFixed(2)}%
+                          </span>{' '}
+                          vs USDT
+                        </>
+                      ) : (
+                        `${p.symbol}/USDT`
+                      )}
+                    </span>
                     <span className="font-mono-num flex items-center gap-1 shrink-0">
                       <span className="text-purple-200">${formatPrice6(p.price)}</span>
-                      <span className={up ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
-                        {up ? '+' : ''}
-                        {p.change24hPct.toFixed(2)}%
-                      </span>
+                      {!isCoinBFilter && (
+                        <span className={up ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
+                          {up ? '+' : ''}
+                          {p.change24hPct.toFixed(2)}%
+                        </span>
+                      )}
                     </span>
                   </button>
                 );
@@ -330,11 +385,11 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
             )}
           </div>
         ) : (
-          /* UNIQUEMENT la paire choisie affichée */
+          /* UNIQUEMENT la paire choisie affichée vs USDT (jamais Coin B vs Coin A) */
           <div className="p-2 rounded-lg bg-[#0D0720] border border-purple-500/35 space-y-0.5">
             <div className="flex items-center justify-between gap-1">
               <span className="font-mono-num font-black text-xs text-white truncate">
-                {selectedSym}/USDT
+                {selectedSym} vs USDT
               </span>
               <span
                 className={`font-mono-num font-black text-[10px] ${
@@ -342,11 +397,11 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                 }`}
               >
                 {isUp ? '+' : ''}
-                {pctTantara.toFixed(2)}%
+                {pctTantara.toFixed(2)}% vs USDT
               </span>
             </div>
             <div className="flex items-center justify-between gap-1 text-[10px] font-mono-num">
-              <span className="text-purple-300">Tantara Bybit</span>
+              <span className="text-purple-300">Direct Bybit</span>
               <span className="text-emerald-300 font-bold">${formatPrice6(priceVal)}</span>
             </div>
           </div>
@@ -453,27 +508,27 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
 
   return (
     <div className="space-y-3">
-      {/* BADGE STOP LOSS -2% ACTIVE */}
-      <div className="px-3 py-2 rounded-xl bg-rose-600/20 border-2 border-rose-500 flex items-center justify-between gap-2 shadow-[0_0_12px_rgba(244,63,94,0.2)]">
+      {/* BADGE STRATÉGIE MANUELLE ÉCHANGE + MINIMUM BYBIT 5$ */}
+      <div className="px-3 py-2 rounded-xl bg-emerald-600/20 border-2 border-emerald-400/70 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="w-2.5 h-2.5 rounded-sm bg-rose-500 animate-pulse shrink-0" />
-          <span className="font-mono-num font-black text-xs text-rose-100 tracking-wide truncate">
-            STOP LOSS -2% ACTIVE
+          <span className="w-2.5 h-2.5 rounded-sm bg-emerald-400 shrink-0" />
+          <span className="font-mono-num font-black text-xs text-emerald-100 tracking-wide truncate">
+            STRATÉGIE MANUELLE ÉCHANGE
           </span>
         </div>
-        <span className="font-mono-num text-[10px] font-bold text-rose-200 shrink-0">
-          SPOT ONLY · 1$ MINI
+        <span className="font-mono-num text-[10px] font-bold text-amber-200 shrink-0">
+          SPOT ONLY · 5$ MINI BYBIT
         </span>
       </div>
 
-      {/* 1. TOP - COIN SELECTION (RECHERCHE + COIN CHOISI UNIQUEMENT) */}
+      {/* 1. TOP - COIN SELECTION (COIN A & FILTRE COIN B % VS USDT) */}
       <div className="p-3 rounded-2xl bg-[#1D1240] border-2 border-[#8B5CF6]/55 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-black text-white">
-            1. Sélection Coin A &amp; Coin B (Bybit Spot)
+            1. Sélection Coin A &amp; Filtre Coin B (% vs USDT)
           </span>
           <span className="text-[10px] font-mono-num font-bold text-emerald-300">
-            {coinA} → {coinB}
+            {coinA} · {coinB} vs USDT
           </span>
         </div>
         <div className="grid grid-cols-2 gap-2">
@@ -487,7 +542,8 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
             setSearchA,
             filteredPairsA,
             'border-rose-400/45',
-            coinB
+            coinB,
+            false
           )}
           {renderCompactPairSelector(
             'Coin B',
@@ -499,12 +555,13 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
             setSearchB,
             filteredPairsB,
             'border-emerald-400/45',
-            coinA
+            coinA,
+            true
           )}
         </div>
       </div>
 
-      {/* 2. SOLDE BYBIT RÉEL (USDT + ARIARY MGA) */}
+      {/* 2. SOLDE BYBIT RÉEL (USDT + ARIARY MGA + COINS DÉTENUS) */}
       <div className="p-3.5 rounded-2xl bg-[#1D1240] border-2 border-[#8B5CF6]/55 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-black text-white">2. Solde Bybit réel</span>
@@ -532,42 +589,50 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
             </span>
           </div>
         </div>
+        <div className="grid grid-cols-2 gap-2 text-[10px] font-mono-num">
+          <div className="px-2 py-1.5 rounded-xl bg-[#150D2E] border border-purple-500/25 flex items-center justify-between">
+            <span className="text-purple-300">Coin A ({coinA})</span>
+            <span className="text-amber-300 font-bold">
+              {formatQty8(coinABalance > 0 ? coinABalance : holdingA?.qty || 0)}
+            </span>
+          </div>
+          <div className="px-2 py-1.5 rounded-xl bg-[#150D2E] border border-purple-500/25 flex items-center justify-between">
+            <span className="text-purple-300">Coin B ({coinB})</span>
+            <span className="text-emerald-300 font-bold">
+              {formatQty8(coinBBalance > 0 ? coinBBalance : holdingB?.qty || 0)}
+            </span>
+          </div>
+        </div>
         <div className="flex items-center justify-between text-[10px] font-mono-num px-2 py-1.5 rounded-xl bg-[#150D2E] border border-purple-500/25">
           <span className="text-purple-200">
             État :{' '}
             <strong className="text-emerald-300">
-              {cyclePhase === 'HOLDING_A'
-                ? `Cycle Aller : En ${holding?.coinA || coinA} — AB to USDT (${holding?.coinA || coinA} → USDT) ou Échange A to B`
+              {cyclePhase === 'HOLDING_AB'
+                ? `Tu as ${coinA} ET ${coinB} — AB to USDT demandera A ou B`
+                : cyclePhase === 'HOLDING_A'
+                ? `Tu as ${coinA} — Tu veux BUY ${coinB} ou AB to USDT (${coinA} → USDT) ?`
                 : cyclePhase === 'HOLDING_B'
-                ? `Cycle Retour : En ${holding?.coinB || coinB} — AB to USDT (${holding?.coinB || coinB} → USDT)`
-                : detectedRealHeld
-                ? `En ${detectedRealHeld.symbol} (Bybit) — Prêt AB to USDT (${detectedRealHeld.symbol} → USDT)`
-                : 'En USDT (Prêt BUY Coin A)'}
+                ? `Tu as ${coinB} — AB to USDT (${coinB} → USDT)`
+                : `En USDT (Prêt BUY ${coinA} ou BUY ${coinB})`}
             </strong>
           </span>
-          {(holding || detectedRealHeld) && (
-            <span className="text-amber-300 font-bold shrink-0">
-              {formatQty8(holding ? (heldAssetBalance ?? holding.qty) : detectedRealHeld!.qty)}{' '}
-              {holding ? holding.symbol : detectedRealHeld!.symbol}
-            </span>
-          )}
         </div>
       </div>
 
-      {/* 3. INVESTISSEMENT (1$ MINI + SLIDER + INPUT MANUEL 10% À 100%) */}
+      {/* 3. INVESTISSEMENT (5$ MINI BYBIT + SLIDER + INPUT MANUEL 10% À 100%) */}
       <div className="p-3.5 rounded-2xl bg-[#1D1240] border-2 border-[#8B5CF6]/55 space-y-2.5">
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <span className="text-xs font-black text-white">3. Investissement (1$ MINI · 10%-100%)</span>
+          <span className="text-xs font-black text-white">3. Investissement (5$ MINI · 10%-100%)</span>
           <button
             type="button"
-            onClick={selectMinOneDollar}
+            onClick={selectMinFiveDollar}
             className={`px-2 py-0.5 rounded-lg text-[10px] font-mono-num font-black border transition ${
-              exactOneDollarMode
+              exactFiveDollarMode
                 ? 'bg-emerald-500 text-slate-950 border-emerald-300'
                 : 'bg-[#150D2E] border-emerald-400/50 text-emerald-300 hover:bg-emerald-500/20'
             }`}
           >
-            1$ MINI
+            5$ MINI
           </button>
         </div>
 
@@ -599,14 +664,14 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
         <div className="p-2.5 rounded-xl bg-[#150D2E] border border-emerald-500/40 space-y-0.5">
           <div className="flex items-center justify-between gap-2">
             <span className="font-mono-num font-black text-xs text-emerald-300">
-              Investissement: {investPct}% = {investUsdt.toFixed(2)} USDT
+              Investissement: {exactFiveDollarMode && effectiveCapitalUsdt >= 5 ? '5$ MINI' : `${investPct}%`} = {investUsdt.toFixed(2)} USDT
             </span>
             <span className="font-mono-num text-[10px] text-purple-200 shrink-0">
               ≈ {Math.round(investUsdt * usdToMga).toLocaleString('fr-FR')} Ar
             </span>
           </div>
           <div className="flex items-center justify-between text-[10px] font-mono-num text-purple-300">
-            <span>Capital actif : {effectiveCapitalUsdt.toFixed(2)} USDT</span>
+            <span>Capital actif : {effectiveCapitalUsdt.toFixed(2)} USDT (Min Bybit: 5.00$)</span>
             <span>
               ≈ {formatQty8(estCoinAQty)} {coinA}
             </span>
@@ -674,7 +739,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
       </div>
 
       {/* 5. MIDDLE - 3 COLONNES GAUCHE -> DROITE DANS UN SEUL CADRE AU CENTRE :
-          [BUY Coin A] | [AB to USDT] | [Échange A to B] */}
+          [BUY Coin A] | [AB to USDT] | [BUY Coin B] (Zéro auto, 100% Manuel) */}
       <div
         ref={tradeFrameRef}
         className="p-3.5 rounded-2xl bg-[#1D1240] border-2 border-emerald-400/60 shadow-[0_0_20px_rgba(16,185,129,0.18)] space-y-3"
@@ -682,19 +747,66 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <span className="text-xs font-black text-white flex items-center gap-1.5">
             <Repeat className="w-4 h-4 text-emerald-400" />
-            5. Trade Échange (SPOT ONLY · Cycle Aller/Retour)
+            5. Stratégie Manuelle Échange (SPOT ONLY · 5$ MINI)
           </span>
-          <span className="text-[10px] font-mono-num font-black text-rose-300">
-            STOP LOSS -2% ACTIVE
+          <span className="text-[10px] font-mono-num font-black text-emerald-300">
+            100% MANUEL · USDT ONLY
           </span>
         </div>
+
+        {/* RÈGLE ARBITRAGE VONJIMAIKA : Toujours demander avant tout */}
+        <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-400/60 text-amber-200 text-[11px] font-mono-num font-black flex items-center justify-between gap-2 flex-wrap">
+          <span>
+            {hasCoinA
+              ? `Tu as ${coinA}, tu veux BUY ${coinB} ?`
+              : `Tu as ${bybitUsdtBalance.toFixed(2)} USDT (Min 5$) — Choisis BUY ${coinA} ou BUY ${coinB}.`}
+          </span>
+          <span className={`text-[10px] ${pctTantaraB >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+            {coinB} {pctTantaraB >= 0 ? '+' : ''}
+            {pctTantaraB.toFixed(2)}% vs USDT
+          </span>
+        </div>
+
+        {/* SI L'UTILISATEUR A COIN A ET COIN B ET CLIQUE AB TO USDT : DEMANDER "CONVERTIR A OU B ?" */}
+        {pendingAbChoice && (
+          <div className="p-3 rounded-xl bg-[#150D2E] border-2 border-amber-400 space-y-2">
+            <div className="text-xs font-black text-amber-300 text-center">
+              CONVERTIR A OU B ? (Un seul coin vers USDT)
+            </div>
+            <div className="grid grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                disabled={Boolean(submittingAction)}
+                onClick={() => void executeAbToUsdt('MANUAL_RETOUR', 'A')}
+                className="py-2 px-2 rounded-xl bg-amber-500 text-slate-950 font-black text-[11px] active:scale-95"
+              >
+                {coinA} → USDT
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(submittingAction)}
+                onClick={() => void executeAbToUsdt('MANUAL_RETOUR', 'B')}
+                className="py-2 px-2 rounded-xl bg-emerald-500 text-slate-950 font-black text-[11px] active:scale-95"
+              >
+                {coinB} → USDT
+              </button>
+              <button
+                type="button"
+                onClick={cancelPendingAbChoice}
+                className="py-2 px-2 rounded-xl bg-[#23154D] border border-purple-400/50 text-purple-100 font-bold text-[11px]"
+              >
+                Annuler
+              </button>
+            </div>
+          </div>
+        )}
 
         {stopLossTriggeredAt && (
           <div className="p-2.5 rounded-xl bg-rose-600/25 border-2 border-rose-500 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <ShieldAlert className="w-4 h-4 text-rose-300 shrink-0" />
               <span className="text-[11px] font-black text-rose-100">
-                STOP LOSS -2% ACTIVE — Bloqué auto &amp; clôturé en USDT immédiatement.
+                Alerte -2% : clique AB to USDT manuellement si tu veux vendre.
               </span>
             </div>
             <button
@@ -702,7 +814,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
               onClick={dismissStopLossBlock}
               className="px-2.5 py-1 rounded-lg bg-rose-500 text-white text-[10px] font-black shrink-0"
             >
-              Débloquer
+              OK
             </button>
           </div>
         )}
@@ -726,8 +838,8 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
             <div className="flex items-center justify-between text-purple-200">
               <span>Entrée: ${formatPrice6(liveHoldingMetrics.entryPrice)}</span>
               <span>Live: ${formatPrice6(liveHoldingMetrics.livePrice)}</span>
-              <span className="text-rose-300 font-bold">
-                SL -2%: ${formatPrice6(liveHoldingMetrics.stopLossPrice)}
+              <span className="text-amber-300 font-bold">
+                Manuel: Pas de vente auto
               </span>
             </div>
           </div>
@@ -747,9 +859,9 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
           </div>
         )}
 
-        {/* 3 COLONNES GAUCHE -> DROITE */}
+        {/* 3 COLONNES GAUCHE -> DROITE : [BUY Coin A] | [AB to USDT] | [BUY Coin B] */}
         <div className="grid grid-cols-3 gap-2 items-end">
-          {/* COLONNE 1 (GAUCHE) : BUY Coin A */}
+          {/* COLONNE 1 (GAUCHE) : BUY Coin A (avec USDT) */}
           <div className="space-y-1.5">
             <div className="p-2 rounded-xl bg-[#150D2E] border border-purple-500/35 space-y-1">
               <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
@@ -757,7 +869,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                 <span className="font-black text-white">${formatPrice6(priceA)}</span>
               </div>
               <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
-                <span className="text-purple-300 truncate">Tantara</span>
+                <span className="text-purple-300 truncate">% vs USDT</span>
                 <span className={`font-black ${pctTantaraA >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
                   {pctTantaraA >= 0 ? '+' : ''}
                   {pctTantaraA.toFixed(2)}%
@@ -768,7 +880,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
             </div>
             <button
               type="button"
-              disabled={buyDisabled}
+              disabled={buyADisabled}
               onClick={() => void executeBuyCoinA()}
               className="w-full min-h-[54px] py-2 px-1 rounded-xl bg-gradient-to-br from-emerald-600 to-emerald-500 text-white font-black text-[11px] shadow flex flex-col items-center justify-center gap-0.5 active:scale-95 transition disabled:opacity-35 disabled:cursor-not-allowed"
             >
@@ -779,20 +891,22 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
             </button>
           </div>
 
-          {/* COLONNE 2 (MILIEU) : AB to USDT (vend Coin A ou Coin B détenu vers USDT) */}
+          {/* COLONNE 2 (MILIEU) : AB to USDT (LE COIN QUE J'AI -> USDT ; si A et B -> demande CONVERTIR A OU B ?) */}
           <div className="space-y-1.5">
             <div className="p-2 rounded-xl bg-[#150D2E] border border-purple-500/35 space-y-1">
               <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
-                <span className="text-purple-300 truncate">USDT reçu</span>
-                <span className="font-black text-amber-300">{estUsdtValueA.toFixed(4)}$</span>
+                <span className="text-purple-300 truncate">USDT est.</span>
+                <span className="font-black text-amber-300">{estUsdtValueActive.toFixed(4)}$</span>
               </div>
               <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
-                <span className="text-purple-300 truncate">Vendre</span>
+                <span className="text-purple-300 truncate">Convertir</span>
                 <span className="font-bold text-purple-100 truncate">
-                  {isHoldingBActive
-                    ? `${holding?.coinB || coinB} → USDT`
-                    : isHoldingAActive
-                    ? `${holding?.coinA || coinA} → USDT`
+                  {hasCoinA && hasCoinB
+                    ? `${coinA} ou ${coinB} ?`
+                    : hasCoinB
+                    ? `${coinB} → USDT`
+                    : hasCoinA
+                    ? `${coinA} → USDT`
                     : 'A / B → USDT'}
                 </span>
               </div>
@@ -807,14 +921,12 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
             >
               <ArrowDown className="w-3.5 h-3.5" />
               <span className="leading-tight text-center">
-                {submittingAction === 'AB_TO_USDT' || submittingAction === 'STOP_LOSS'
-                  ? 'VENTE...'
-                  : 'AB to USDT'}
+                {submittingAction === 'AB_TO_USDT' ? 'VENTE...' : 'AB to USDT'}
               </span>
             </button>
           </div>
 
-          {/* COLONNE 3 (DROITE) : Échange A to B */}
+          {/* COLONNE 3 (DROITE) : BUY COIN B (avec mes USDT uniquement, Coin A reste intact) */}
           <div className="space-y-1.5">
             <div className="p-2 rounded-xl bg-[#150D2E] border border-purple-500/35 space-y-1">
               <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
@@ -822,9 +934,10 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                 <span className="font-black text-white">${formatPrice6(priceB)}</span>
               </div>
               <div className="flex items-center justify-between gap-1 text-[9px] font-mono-num">
-                <span className="text-purple-300 truncate">Qté est.</span>
-                <span className="font-bold text-emerald-300 truncate">
-                  {formatQty8(estCoinBQtyFromA)}
+                <span className="text-purple-300 truncate">% vs USDT</span>
+                <span className={`font-black ${pctTantaraB >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                  {pctTantaraB >= 0 ? '+' : ''}
+                  {pctTantaraB.toFixed(2)}%
                 </span>
               </div>
               {renderAnkehitrinyRow(pctAnkehitrinyB)}
@@ -832,13 +945,16 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
             </div>
             <button
               type="button"
-              disabled={exchangeABDisabled}
-              onClick={() => void executeExchangeToB()}
+              disabled={buyBDisabled}
+              onClick={() => void executeBuyCoinB()}
               className="w-full min-h-[54px] py-2 px-1 rounded-xl bg-gradient-to-br from-[#7C3AED] to-indigo-600 text-white font-black text-[11px] shadow flex flex-col items-center justify-center gap-0.5 active:scale-95 transition disabled:opacity-35 disabled:cursor-not-allowed"
             >
               <ArrowRight className="w-3.5 h-3.5" />
               <span className="leading-tight text-center">
-                {submittingAction === 'EXCHANGE_B' ? 'ÉCHANGE...' : 'Échange A to B'}
+                {submittingAction === 'BUY_B' ? 'BUY...' : `BUY ${coinB}`}
+              </span>
+              <span className="text-[8px] font-mono-num opacity-85">
+                {estCoinBQty > 0 ? `≈ ${estCoinBQty.toFixed(2)} ${coinB}` : 'Avec USDT'}
               </span>
             </button>
           </div>
@@ -979,7 +1095,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                           ? 'bg-rose-500/25 text-rose-200 border border-rose-400/50'
                           : isRetour
                           ? 'bg-amber-500/20 text-amber-200 border border-amber-400/50'
-                          : item.step === 'ALLER_A_TO_B'
+                          : item.step === 'ALLER_BUY_B'
                           ? 'bg-[#7C3AED]/35 text-purple-100 border border-purple-400/50'
                           : 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/50'
                       }`}
@@ -988,6 +1104,8 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                         ? 'STOP LOSS -2%'
                         : item.step === 'RETOUR_USDT'
                         ? 'AB TO USDT'
+                        : item.step === 'ALLER_BUY_B'
+                        ? `BUY ${item.coinB} (USDT)`
                         : item.step === 'ALLER_A_TO_B'
                         ? 'ÉCHANGE A TO B'
                         : `BUY ${item.coinA}`}

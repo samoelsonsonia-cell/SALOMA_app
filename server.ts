@@ -12134,14 +12134,14 @@ export function createSalomaApiApp() {
       const coinASym = String(req.body?.coinA || '').toUpperCase().replace(/\/USDT$/i, '').trim();
       const rawReqUsdt = Number(req.body?.amountUsdt);
       const requestedUsdt =
-        Number.isFinite(rawReqUsdt) && rawReqUsdt >= 0.99 && rawReqUsdt < 1.0 ? 1.0 : rawReqUsdt;
+        Number.isFinite(rawReqUsdt) && rawReqUsdt >= 4.95 && rawReqUsdt < 5.0 ? 5.0 : rawReqUsdt;
 
       if (!coinASym) {
         res.status(400).json({ ok: false, error: 'Sélectionnez un Coin A valide.' });
         return;
       }
-      if (!Number.isFinite(requestedUsdt) || requestedUsdt < 1.0) {
-        res.status(400).json({ ok: false, error: 'Minimum 1$ (1.00 USDT) requis pour acheter Coin A.' });
+      if (!Number.isFinite(requestedUsdt) || requestedUsdt < 5.0) {
+        res.status(400).json({ ok: false, error: 'Minimum 5$ (5.00 USDT) requis (minimum Bybit).' });
         return;
       }
 
@@ -12156,16 +12156,16 @@ export function createSalomaApiApp() {
         res.status(400).json({ ok: false, error: bal.error || 'Bybit API déconnecté. Vérifiez vos clés API.' });
         return;
       }
-      if (bal.usdtBalance < 1.0) {
+      if (bal.usdtBalance < 5.0) {
         res.status(400).json({
           ok: false,
-          error: `Solde Bybit réel insuffisant (${bal.usdtBalance.toFixed(4)} USDT < 1.00 USDT requis).`
+          error: `Solde Bybit réel insuffisant (${bal.usdtBalance.toFixed(4)} USDT < 5.00 USDT minimum Bybit).`
         });
         return;
       }
 
       const effectiveUsdt = Number(
-        Math.max(1.0, Math.min(requestedUsdt, Math.floor(bal.usdtBalance * 100) / 100)).toFixed(2)
+        Math.max(5.0, Math.min(requestedUsdt, Math.floor(bal.usdtBalance * 100) / 100)).toFixed(2)
       );
       if (effectiveUsdt > bal.usdtBalance + 1e-6) {
         res.status(400).json({
@@ -12199,7 +12199,6 @@ export function createSalomaApiApp() {
 
       const rawPrice = bookA?.bestAsk || bookA?.midPrice || tickerA?.price || 0;
       const execPrice = rawPrice > 0 ? Number(rawPrice.toFixed(8)) : 0;
-      // Calcul complet 8 décimales (ex: 1$ / 0.009$ = 111.11111111 MON) — ne jamais arrondir à 0
       const grossQty = execPrice > 0 ? effectiveUsdt / execPrice : 0;
       const netQtyEst = grossQty > 0 ? Number((grossQty * 0.999).toFixed(8)) : 0;
       const actualQty =
@@ -12227,7 +12226,7 @@ export function createSalomaApiApp() {
     }
   });
 
-  app.post('/api/manual-exchange/exchange-to-b', requireAuth, requireVerified, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/manual-exchange/buy-b', requireAuth, requireVerified, async (req: AuthedRequest, res: Response) => {
     try {
       const spotOnlyGuard = assertBotExchangeSpotOnly({
         executionMode: req.body?.executionMode ?? 'SPOT_ONLY',
@@ -12240,167 +12239,106 @@ export function createSalomaApiApp() {
         return;
       }
 
-      const coinASym = String(req.body?.coinA || '').toUpperCase().replace(/\/USDT$/i, '').trim();
       const coinBSym = String(req.body?.coinB || '').toUpperCase().replace(/\/USDT$/i, '').trim();
-      const qtyA = Number(req.body?.qtyA);
-      const amountUsdt = Number(req.body?.amountUsdt) || 1;
+      const rawReqUsdt = Number(req.body?.amountUsdt);
+      const requestedUsdt =
+        Number.isFinite(rawReqUsdt) && rawReqUsdt >= 4.95 && rawReqUsdt < 5.0 ? 5.0 : rawReqUsdt;
 
-      if (!coinASym || !coinBSym || coinASym === coinBSym) {
-        res.status(400).json({ ok: false, error: 'Coin B doit être différent de Coin A.' });
+      if (!coinBSym) {
+        res.status(400).json({ ok: false, error: 'Sélectionnez un Coin B valide.' });
         return;
       }
-      if (!Number.isFinite(qtyA) || qtyA <= 0) {
-        res.status(400).json({ ok: false, error: 'Quantité Coin A invalide pour échange.' });
+      if (!Number.isFinite(requestedUsdt) || requestedUsdt < 5.0) {
+        res.status(400).json({ ok: false, error: 'Minimum 5$ (5.00 USDT) requis pour BUY Coin B (minimum Bybit).' });
         return;
       }
 
-      const [market, instrumentsMap, bookA, bookB] = await Promise.all([
+      const [bal, market, instrumentsMap, bookB] = await Promise.all([
+        resolveBybitSpotBalanceForBotExchange(),
         fetchAllBybitSpotPairsForExchange(),
         fetchBybitSpotInstrumentsMin1Usdt(),
-        fetchDetailedBybitSpotOrderbook(coinASym),
         fetchDetailedBybitSpotOrderbook(coinBSym)
       ]);
 
-      const allInstruments = bybitSpotAllInstrumentsCache?.map || instrumentsMap;
-      const tickerA = market.pairs.find(p => p.symbol === coinASym);
-      const tickerB = market.pairs.find(p => p.symbol === coinBSym);
-      const ruleA = allInstruments.get(coinASym);
-      const ruleB = allInstruments.get(coinBSym);
-
-      // 1) Vérifier si paire Spot directe A/B existe et est liquide (jamais Convert)
-      const directCross = bybitSpotDirectCrossPairsCache?.map.get(`${coinASym}/${coinBSym}`);
-      const refPriceB = bookB?.midPrice || tickerB?.price || 0;
-      if (directCross && qtyA >= directCross.minOrderQty && refPriceB > 0) {
-        const directBook = await fetchRealBybitOrderbook(coinASym, coinBSym, refPriceB);
-        if (directBook && directBook.isRealLiquid && directBook.spreadPct <= 0.5) {
-          const directSell = await executeSingleSponsorSpotOrder('bybit', 'SELL', coinASym, qtyA, {
-            quoteSym: coinBSym,
-            baseDecimals: directCross.baseDecimals,
-            quoteDecimals: directCross.quoteDecimals,
-            clampSellToAvailable: true
-          });
-          if (directSell.ok) {
-            await new Promise(resolve => setTimeout(resolve, 200));
-            const [heldB, freshBal] = await Promise.all([
-              checkSponsorAssetBalance('bybit', coinBSym),
-              resolveBybitSpotBalanceForBotExchange()
-            ]);
-            const estQtyB = Number((qtyA * directBook.bestBid * 0.999).toFixed(8));
-            const actualQtyB =
-              heldB.connected && heldB.available > 0
-                ? Number(Math.min(heldB.available, estQtyB * 1.05).toFixed(8))
-                : estQtyB;
-            const entryPriceB = Number((bookB?.bestAsk || tickerB?.price || 0).toFixed(8));
-            const sellPriceA = Number((bookA?.bestBid || tickerA?.price || 0).toFixed(8));
-            res.json({
-              ok: true,
-              coinA: coinASym,
-              coinB: coinBSym,
-              usedDirectPair: true,
-              sellPriceA,
-              entryPriceB,
-              qtyB: actualQtyB,
-              amountUsdt: Number((actualQtyB * entryPriceB).toFixed(6)),
-              feeUsdt: Number((amountUsdt * 0.001).toFixed(6)),
-              orderId: directSell.orderId || null,
-              usdtBalance: freshBal.usdtBalance,
-              capitalAr: freshBal.capitalAr
-            });
-            return;
-          }
-        }
+      if (!bal.connected) {
+        res.status(400).json({ ok: false, error: bal.error || 'Bybit API déconnecté. Vérifiez vos clés API.' });
+        return;
+      }
+      if (bal.usdtBalance < 5.0) {
+        res.status(400).json({
+          ok: false,
+          error: `Solde USDT Bybit insuffisant (${bal.usdtBalance.toFixed(4)} USDT < 5.00 USDT minimum Bybit). Coin A reste intact.`
+        });
+        return;
       }
 
-      // 2) Exécution 2 jambes Spot Market : SELL A/USDT puis BUY B/USDT (aucun blocage prix)
-      const sellA = await executeSingleSponsorSpotOrder('bybit', 'SELL', coinASym, qtyA, {
-        baseDecimals: ruleA?.baseDecimals ?? 6,
-        quoteDecimals: ruleA?.quoteDecimals ?? 2,
-        clampSellToAvailable: true
+      const effectiveUsdt = Number(
+        Math.max(5.0, Math.min(requestedUsdt, Math.floor(bal.usdtBalance * 100) / 100)).toFixed(2)
+      );
+      if (effectiveUsdt > bal.usdtBalance + 1e-6) {
+        res.status(400).json({
+          ok: false,
+          error: `Montant (${effectiveUsdt.toFixed(2)} USDT) supérieur au solde USDT Bybit (${bal.usdtBalance.toFixed(4)} USDT).`
+        });
+        return;
+      }
+
+      const allInstruments = bybitSpotAllInstrumentsCache?.map || instrumentsMap;
+      const tickerB = market.pairs.find(p => p.symbol === coinBSym);
+      const ruleB = allInstruments.get(coinBSym);
+
+      const orderRes = await executeSingleSponsorSpotOrder('bybit', 'BUY', coinBSym, effectiveUsdt, {
+        baseDecimals: ruleB?.baseDecimals ?? 6,
+        quoteDecimals: ruleB?.quoteDecimals ?? 2
       });
-      if (!sellA.ok) {
-        const exactErr = sellA.rawReason
-          ? `Bybit${sellA.retCode ? ` [${sellA.retCode}]` : ''}: ${sellA.rawReason}`
-          : sellA.reason || `Échec vente Spot ${coinASym}/USDT.`;
+      if (!orderRes.ok) {
+        const exactErr = orderRes.rawReason
+          ? `Bybit${orderRes.retCode ? ` [${orderRes.retCode}]` : ''}: ${orderRes.rawReason}`
+          : orderRes.reason || `Échec BUY ${coinBSym}/USDT sur Bybit.`;
         res.status(400).json({ ok: false, error: exactErr });
         return;
       }
 
       await new Promise(resolve => setTimeout(resolve, 200));
-      const sellPriceA = Number((bookA?.bestBid || tickerA?.price || 0).toFixed(8));
-      const estimatedUsdtFromA = sellPriceA > 0 ? qtyA * sellPriceA * 0.999 : amountUsdt;
-      const usdtAfterSell = await resolveBybitSpotBalanceForBotExchange();
-      const buyBudgetUsdt = Number(
-        Math.min(
-          Math.floor(usdtAfterSell.usdtBalance * 100) / 100,
-          Math.max(1.0, Number(estimatedUsdtFromA.toFixed(2)))
-        ).toFixed(2)
-      );
-
-      if (!usdtAfterSell.connected || buyBudgetUsdt < 1.0) {
-        res.status(400).json({
-          ok: false,
-          soldAOnly: true,
-          sellPriceA,
-          usdtBalance: usdtAfterSell.usdtBalance,
-          capitalAr: usdtAfterSell.capitalAr,
-          error: `${coinASym} vendu en USDT, mais montant (${buyBudgetUsdt.toFixed(2)} USDT) < 1$ MINI pour acheter ${coinBSym}.`
-        });
-        return;
-      }
-
-      const buyB = await executeSingleSponsorSpotOrder('bybit', 'BUY', coinBSym, buyBudgetUsdt, {
-        baseDecimals: ruleB?.baseDecimals ?? 6,
-        quoteDecimals: ruleB?.quoteDecimals ?? 2
-      });
-      if (!buyB.ok) {
-        const exactErr = buyB.rawReason
-          ? `Bybit${buyB.retCode ? ` [${buyB.retCode}]` : ''}: ${buyB.rawReason}`
-          : buyB.reason || `${coinASym} vendu en USDT, mais échec BUY ${coinBSym}/USDT.`;
-        res.status(400).json({
-          ok: false,
-          soldAOnly: true,
-          sellPriceA,
-          usdtBalance: usdtAfterSell.usdtBalance,
-          capitalAr: usdtAfterSell.capitalAr,
-          error: exactErr
-        });
-        return;
-      }
-
-      await new Promise(resolve => setTimeout(resolve, 200));
-      const [heldB, freshBal] = await Promise.all([
+      const [heldBal, freshBal] = await Promise.all([
         checkSponsorAssetBalance('bybit', coinBSym),
         resolveBybitSpotBalanceForBotExchange()
       ]);
 
-      const rawPriceB = bookB?.bestAsk || bookB?.midPrice || tickerB?.price || 0;
-      const entryPriceB = rawPriceB > 0 ? Number(rawPriceB.toFixed(8)) : 0;
-      const grossQtyB = entryPriceB > 0 ? buyBudgetUsdt / entryPriceB : 0;
-      const estQtyB = grossQtyB > 0 ? Number((grossQtyB * 0.999).toFixed(8)) : 0;
-      const actualQtyB =
-        heldB.connected && heldB.available > 0
+      const rawPrice = bookB?.bestAsk || bookB?.midPrice || tickerB?.price || 0;
+      const execPrice = rawPrice > 0 ? Number(rawPrice.toFixed(8)) : 0;
+      const grossQty = execPrice > 0 ? effectiveUsdt / execPrice : 0;
+      const netQtyEst = grossQty > 0 ? Number((grossQty * 0.999).toFixed(8)) : 0;
+      const actualQty =
+        heldBal.connected && heldBal.available > 0
           ? Number(
-              (grossQtyB > 0 ? Math.min(heldB.available, grossQtyB * 1.05) : heldB.available).toFixed(8)
+              (grossQty > 0 ? Math.min(heldBal.available, grossQty * 1.05) : heldBal.available).toFixed(8)
             )
-          : estQtyB;
+          : netQtyEst > 0
+          ? netQtyEst
+          : Number(grossQty.toFixed(8));
 
       res.json({
         ok: true,
-        coinA: coinASym,
         coinB: coinBSym,
-        usedDirectPair: false,
-        sellPriceA,
-        entryPriceB,
-        qtyB: actualQtyB,
-        amountUsdt: buyBudgetUsdt,
-        feeUsdt: Number((buyBudgetUsdt * 0.002).toFixed(6)),
-        orderId: buyB.orderId || sellA.orderId || null,
+        entryPrice: execPrice,
+        qty: actualQty,
+        amountUsdt: effectiveUsdt,
+        feeUsdt: Number((effectiveUsdt * 0.001).toFixed(6)),
+        orderId: orderRes.orderId || null,
         usdtBalance: freshBal.usdtBalance,
         capitalAr: freshBal.capitalAr
       });
     } catch (err) {
-      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Erreur échange A→B.' });
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Erreur BUY Coin B.' });
     }
+  });
+
+  app.post('/api/manual-exchange/exchange-to-b', requireAuth, requireVerified, (_req: AuthedRequest, res: Response) => {
+    res.status(403).json({
+      ok: false,
+      error: 'ÉCHANGE A TO B désactivé. Utilisez BUY COIN B avec USDT (Coin A reste intact dans le portefeuille).'
+    });
   });
 
   app.post('/api/manual-exchange/ab-to-usdt', requireAuth, requireVerified, async (req: AuthedRequest, res: Response) => {
@@ -12417,17 +12355,17 @@ export function createSalomaApiApp() {
       }
 
       const requestedHeld = String(req.body?.heldSymbol || '').toUpperCase().replace(/\/USDT$/i, '').trim();
+      const strictTarget = Boolean(req.body?.strictTarget);
       const coinASym = String(req.body?.coinA || '').toUpperCase().replace(/\/USDT$/i, '').trim();
       const coinBSym = String(req.body?.coinB || '').toUpperCase().replace(/\/USDT$/i, '').trim();
       const requestedQty = Number(req.body?.qty);
-      const initialAmountUsdt = Number(req.body?.initialAmountUsdt) || 1;
+      const initialAmountUsdt = Number(req.body?.initialAmountUsdt) || 5;
       const reason = req.body?.reason === 'STOP_LOSS' ? 'STOP_LOSS' : 'MANUAL_RETOUR';
 
-      // Vérifier le solde réel Bybit sur A, B ou heldSymbol pour vendre automatiquement la coin détenue (A ou B)
       const [balRequested, balA, balB] = await Promise.all([
         requestedHeld ? checkSponsorAssetBalance('bybit', requestedHeld) : Promise.resolve(null),
-        coinASym && coinASym !== requestedHeld ? checkSponsorAssetBalance('bybit', coinASym) : Promise.resolve(null),
-        coinBSym && coinBSym !== requestedHeld ? checkSponsorAssetBalance('bybit', coinBSym) : Promise.resolve(null)
+        !strictTarget && coinASym && coinASym !== requestedHeld ? checkSponsorAssetBalance('bybit', coinASym) : Promise.resolve(null),
+        !strictTarget && coinBSym && coinBSym !== requestedHeld ? checkSponsorAssetBalance('bybit', coinBSym) : Promise.resolve(null)
       ]);
 
       let targetSymbol = requestedHeld;
@@ -12436,8 +12374,10 @@ export function createSalomaApiApp() {
       if (requestedHeld && balRequested?.connected && balRequested.available > 0) {
         targetSymbol = requestedHeld;
         targetQty = targetQty > 0 ? Math.min(targetQty, balRequested.available) : balRequested.available;
+      } else if (strictTarget) {
+        targetSymbol = requestedHeld;
+        targetQty = 0;
       } else if (!requestedHeld || (balRequested?.connected && balRequested.available <= 0)) {
-        // Si la position suivie est vide sur Bybit ou absente, basculer automatiquement sur B (Retour) ou A (Aller) réellement détenu
         if (balB?.connected && balB.available > 0) {
           targetSymbol = coinBSym;
           targetQty = balB.available;
@@ -12450,7 +12390,9 @@ export function createSalomaApiApp() {
       if (!targetSymbol || !Number.isFinite(targetQty) || targetQty <= 0) {
         res.status(400).json({
           ok: false,
-          error: `Aucune position valide (${coinASym || 'Coin A'} ou ${coinBSym || 'Coin B'}) à vendre vers USDT.`
+          error: strictTarget && requestedHeld
+            ? `Solde ${requestedHeld} insuffisant sur Bybit pour convertir en USDT.`
+            : `Aucune position valide (${coinASym || 'Coin A'} ou ${coinBSym || 'Coin B'}) à vendre vers USDT.`
         });
         return;
       }
