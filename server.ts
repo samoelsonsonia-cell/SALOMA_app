@@ -5,6 +5,7 @@ import os from 'os';
 import fs from 'fs';
 import http from 'http';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import { EventEmitter } from 'events';
 import WebSocket, { WebSocketServer } from 'ws';
 import bcrypt from 'bcryptjs';
@@ -1822,6 +1823,377 @@ function applyExternalTickerUpdate(
   }
 }
 
+interface BybitSpotLiveTickerEntry {
+  symbol: string;
+  price: number;
+  prevPrice24h: number;
+  change24hPct: number;
+  high24h: number;
+  low24h: number;
+  turnover24h: number;
+  updatedAt: number;
+}
+
+interface BybitSpotOrderbookPressure {
+  bids: Map<string, number>;
+  asks: Map<string, number>;
+  buyerPct: number;
+  sellerPct: number;
+  bidUsdt: number;
+  askUsdt: number;
+  bestBid: number;
+  bestAsk: number;
+  updatedAt: number;
+}
+
+const bybitSpotAllTickers = new Map<string, BybitSpotLiveTickerEntry>();
+const bybitSpotOrderbookStore = new Map<string, BybitSpotOrderbookPressure>();
+const subscribedBybitSpotTickers = new Set<string>();
+const subscribedBybitSpotOrderbooks = new Set<string>();
+const dirtySpotBatchSymbols = new Set<string>();
+const clientSpotSubscriptions = new WeakMap<
+  WebSocket,
+  { symbol: string; filterOpen: boolean; lastSentKey: string }
+>();
+let bybitSpotWsClient: WebSocket | null = null;
+let spotBroadcastTimer: NodeJS.Timeout | null = null;
+const spotObSeedInFlight = new Set<string>();
+
+function applyBybitSpotOrderbookDelta(
+  symRaw: string,
+  isSnapshot: boolean,
+  rawBids: Array<[string, string]>,
+  rawAsks: Array<[string, string]>
+) {
+  const sym = symRaw.toUpperCase().replace(/USDT$/i, '').trim();
+  if (!sym || sym === 'USDT') return;
+
+  let entry = bybitSpotOrderbookStore.get(sym);
+  if (!entry || isSnapshot) {
+    entry = {
+      bids: new Map<string, number>(),
+      asks: new Map<string, number>(),
+      buyerPct: 50,
+      sellerPct: 50,
+      bidUsdt: 0,
+      askUsdt: 0,
+      bestBid: 0,
+      bestAsk: 0,
+      updatedAt: Date.now()
+    };
+    bybitSpotOrderbookStore.set(sym, entry);
+  }
+
+  for (const [pStr, qStr] of rawBids) {
+    const pNum = parseFloat(pStr);
+    if (!Number.isFinite(pNum) || pNum <= 0) continue;
+    const pKey = String(pNum);
+    const q = parseFloat(qStr);
+    if (!Number.isFinite(q) || q <= 0) {
+      entry.bids.delete(pKey);
+    } else {
+      entry.bids.set(pKey, q);
+    }
+  }
+  for (const [pStr, qStr] of rawAsks) {
+    const pNum = parseFloat(pStr);
+    if (!Number.isFinite(pNum) || pNum <= 0) continue;
+    const pKey = String(pNum);
+    const q = parseFloat(qStr);
+    if (!Number.isFinite(q) || q <= 0) {
+      entry.asks.delete(pKey);
+    } else {
+      entry.asks.set(pKey, q);
+    }
+  }
+
+  const sortedBids = Array.from(entry.bids.entries())
+    .map(([p, q]) => [parseFloat(p), q] as const)
+    .filter(([p, q]) => Number.isFinite(p) && p > 0 && Number.isFinite(q) && q > 0)
+    .sort((a, b) => b[0] - a[0])
+    .slice(0, 25);
+
+  const sortedAsks = Array.from(entry.asks.entries())
+    .map(([p, q]) => [parseFloat(p), q] as const)
+    .filter(([p, q]) => Number.isFinite(p) && p > 0 && Number.isFinite(q) && q > 0)
+    .sort((a, b) => a[0] - b[0])
+    .slice(0, 25);
+
+  if (entry.bids.size > 120) {
+    entry.bids = new Map(sortedBids.map(([p, q]) => [String(p), q]));
+  }
+  if (entry.asks.size > 120) {
+    entry.asks = new Map(sortedAsks.map(([p, q]) => [String(p), q]));
+  }
+
+  const bidUsdt = sortedBids.reduce((acc, [p, q]) => acc + p * q, 0);
+  const askUsdt = sortedAsks.reduce((acc, [p, q]) => acc + p * q, 0);
+  const totalUsdt = bidUsdt + askUsdt;
+  const buyerPct = totalUsdt > 0 ? Number(((bidUsdt / totalUsdt) * 100).toFixed(1)) : 50;
+  const sellerPct = Number((100 - buyerPct).toFixed(1));
+
+  entry.bidUsdt = Number(bidUsdt.toFixed(2));
+  entry.askUsdt = Number(askUsdt.toFixed(2));
+  entry.buyerPct = buyerPct;
+  entry.sellerPct = sellerPct;
+  entry.bestBid = sortedBids[0]?.[0] || entry.bestBid;
+  entry.bestAsk = sortedAsks[0]?.[0] || entry.bestAsk;
+  entry.updatedAt = Date.now();
+}
+
+async function seedBybitOrderbookSnapshotRest(symRaw: string) {
+  const sym = symRaw.toUpperCase().replace(/[^A-Z0-9]/g, '').trim();
+  if (!sym || sym === 'USDT' || spotObSeedInFlight.has(sym)) return;
+  spotObSeedInFlight.add(sym);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    const r = await fetch(
+      `https://api.bybit.com/v5/market/orderbook?category=spot&symbol=${encodeURIComponent(sym)}USDT&limit=25`,
+      { headers: { Accept: 'application/json' }, signal: controller.signal }
+    );
+    if (r.ok) {
+      const j = (await r.json()) as {
+        retCode?: number;
+        result?: { b?: Array<[string, string]>; a?: Array<[string, string]> };
+      };
+      if (j?.retCode === 0 && j.result && !bybitSpotOrderbookStore.has(sym)) {
+        applyBybitSpotOrderbookDelta(sym, true, j.result.b || [], j.result.a || []);
+      }
+    }
+  } catch {
+    // ignore transient REST seed error
+  } finally {
+    clearTimeout(timer);
+    spotObSeedInFlight.delete(sym);
+  }
+}
+
+function ensureBybitSpotSymbolSubscribed(symRaw: string) {
+  const sym = String(symRaw || 'BTC')
+    .toUpperCase()
+    .replace(/\/USDT$/i, '')
+    .replace(/USDT$/i, '')
+    .trim();
+  if (!sym || sym === 'USDT' || sym === 'SALOMA') return;
+
+  const args: string[] = [];
+  if (!subscribedBybitSpotTickers.has(sym)) {
+    subscribedBybitSpotTickers.add(sym);
+    args.push(`tickers.${sym}USDT`);
+  }
+  if (!subscribedBybitSpotOrderbooks.has(sym)) {
+    if (subscribedBybitSpotOrderbooks.size > 20) {
+      const oldest = subscribedBybitSpotOrderbooks.values().next().value;
+      if (oldest && oldest !== sym) {
+        subscribedBybitSpotOrderbooks.delete(oldest);
+        if (bybitSpotWsClient && bybitSpotWsClient.readyState === WebSocket.OPEN) {
+          try {
+            bybitSpotWsClient.send(
+              JSON.stringify({ op: 'unsubscribe', args: [`orderbook.50.${oldest}USDT`] })
+            );
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    subscribedBybitSpotOrderbooks.add(sym);
+    args.push(`orderbook.50.${sym}USDT`);
+  }
+
+  if (args.length > 0 && bybitSpotWsClient && bybitSpotWsClient.readyState === WebSocket.OPEN) {
+    try {
+      bybitSpotWsClient.send(JSON.stringify({ op: 'subscribe', args }));
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!bybitSpotOrderbookStore.has(sym)) {
+    void seedBybitOrderbookSnapshotRest(sym);
+  }
+}
+
+async function seedAndSubscribeAllBybitSpotPairs(ws: WebSocket) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const domains = ['https://api.bybit.com', 'https://api.bytick.com'];
+    for (const baseUrl of domains) {
+      try {
+        const r = await fetch(`${baseUrl}/v5/market/tickers?category=spot`, {
+          headers: { Accept: 'application/json', 'User-Agent': 'SalomaTradingPlatform/1.0' },
+          signal: controller.signal
+        });
+        if (!r.ok) continue;
+        const j = (await r.json()) as {
+          retCode?: number;
+          result?: {
+            list?: Array<{
+              symbol?: string;
+              lastPrice?: string;
+              prevPrice24h?: string;
+              price24hPcnt?: string;
+              highPrice24h?: string;
+              lowPrice24h?: string;
+              turnover24h?: string;
+            }>;
+          };
+        };
+        const rows = j?.retCode === 0 && Array.isArray(j?.result?.list) ? j.result.list : [];
+        if (rows.length === 0) continue;
+
+        const toSub: string[] = [];
+        for (const row of rows) {
+          if (typeof row.symbol !== 'string' || !row.symbol.endsWith('USDT')) continue;
+          const sym = row.symbol.slice(0, -4).toUpperCase().trim();
+          if (!sym || sym === 'USDT' || sym === 'USDC' || sym === 'DAI' || sym === 'FDUSD' || sym === 'TUSD') {
+            continue;
+          }
+          const last = parseFloat(row.lastPrice || '') || 0;
+          if (last <= 0) continue;
+          const prev24h = parseFloat(row.prevPrice24h || '') || 0;
+          const rawPcnt = parseFloat(row.price24hPcnt || '');
+          const change24hPct =
+            prev24h > 0
+              ? Number((((last - prev24h) / prev24h) * 100).toFixed(4))
+              : Number(((!Number.isNaN(rawPcnt) ? rawPcnt : 0) * 100).toFixed(4));
+          const high24h = parseFloat(row.highPrice24h || '') || last;
+          const low24h = parseFloat(row.lowPrice24h || '') || last;
+          const turnover24h = parseFloat(row.turnover24h || '') || 0;
+
+          bybitSpotAllTickers.set(sym, {
+            symbol: sym,
+            price: last,
+            prevPrice24h: prev24h,
+            change24hPct,
+            high24h,
+            low24h,
+            turnover24h,
+            updatedAt: Date.now()
+          });
+          bybitSpotPriceFallbackMap.set(sym, last);
+          dirtySpotBatchSymbols.add(sym);
+
+          if (!subscribedBybitSpotTickers.has(sym)) {
+            subscribedBybitSpotTickers.add(sym);
+            toSub.push(`tickers.${sym}USDT`);
+          }
+        }
+
+        if (ws.readyState === WebSocket.OPEN && toSub.length > 0) {
+          for (let i = 0; i < toSub.length; i += 10) {
+            ws.send(JSON.stringify({ op: 'subscribe', args: toSub.slice(i, i + 10) }));
+          }
+        }
+        break;
+      } catch {
+        // try mirror
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function buildSpotLiveTickPayload(symRaw: string) {
+  const sym = String(symRaw || 'BTC')
+    .toUpperCase()
+    .replace(/\/USDT$/i, '')
+    .replace(/USDT$/i, '')
+    .trim();
+  const ticker = bybitSpotAllTickers.get(sym);
+  const ob = bybitSpotOrderbookStore.get(sym);
+  const fallbackCoin = marketCache.bybitOnline ? marketCache.coins[sym] : undefined;
+  const price =
+    ticker && ticker.price > 0
+      ? ticker.price
+      : fallbackCoin && fallbackCoin.bybitPrice > 0
+      ? fallbackCoin.bybitPrice
+      : 0;
+  const prevPrice24h = ticker?.prevPrice24h || 0;
+  const changePct =
+    price > 0 && prevPrice24h > 0
+      ? Number((((price - prevPrice24h) / prevPrice24h) * 100).toFixed(4))
+      : ticker
+      ? ticker.change24hPct
+      : fallbackCoin
+      ? Number(fallbackCoin.change24h.toFixed(4))
+      : 0;
+
+  return {
+    type: 'spot_live' as const,
+    symbol: sym,
+    price,
+    prevPrice24h,
+    changePct,
+    buyerPct: ob ? ob.buyerPct : 50,
+    sellerPct: ob ? ob.sellerPct : 50,
+    bidUsdt: ob ? ob.bidUsdt : 0,
+    askUsdt: ob ? ob.askUsdt : 0,
+    bestBid: ob ? ob.bestBid : 0,
+    bestAsk: ob ? ob.bestAsk : 0,
+    ts: Date.now()
+  };
+}
+
+function startSpotLiveBroadcastLoop() {
+  if (spotBroadcastTimer) return;
+  spotBroadcastTimer = setInterval(() => {
+    if (!wssPrices || wssPrices.clients.size === 0) return;
+
+    let batchPayloadStr: string | null = null;
+    if (dirtySpotBatchSymbols.size > 0) {
+      const items: Array<[string, number, number]> = [];
+      for (const s of dirtySpotBatchSymbols) {
+        const rec = bybitSpotAllTickers.get(s);
+        if (rec && rec.price > 0) {
+          items.push([s, rec.price, rec.change24hPct]);
+        }
+        if (items.length >= 80) break;
+      }
+      for (const [s] of items) {
+        dirtySpotBatchSymbols.delete(s);
+      }
+      if (items.length > 0) {
+        batchPayloadStr = JSON.stringify({
+          type: 'spot_batch',
+          items,
+          ts: Date.now()
+        });
+      }
+    }
+
+    for (const client of wssPrices.clients) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      const sub = clientSpotSubscriptions.get(client) || {
+        symbol: 'BTC',
+        filterOpen: false,
+        lastSentKey: ''
+      };
+      const payload = buildSpotLiveTickPayload(sub.symbol);
+      const key = `${payload.symbol}|${payload.price}|${payload.changePct}|${payload.buyerPct}|${payload.sellerPct}`;
+      if (key !== sub.lastSentKey) {
+        sub.lastSentKey = key;
+        clientSpotSubscriptions.set(client, sub);
+        try {
+          client.send(JSON.stringify(payload));
+        } catch {
+          // ignore closed socket
+        }
+      }
+      if (batchPayloadStr && sub.filterOpen) {
+        try {
+          client.send(batchPayloadStr);
+        } catch {
+          // ignore closed socket
+        }
+      }
+    }
+  }, 100);
+}
+
 let wsStarted = false;
 function startExchangeWebSockets() {
   if (wsStarted) return;
@@ -1831,48 +2203,97 @@ function startExchangeWebSockets() {
     s => s !== 'USDT' && s !== 'SALOMA'
   );
 
-  // 1) BYBIT V5 SPOT WEBSOCKET
+  // 1) BYBIT V5 SPOT WEBSOCKET (ALL USDT TICKERS + DYNAMIC ORDERBOOK.50 0.1s)
   const connectBybit = () => {
     let pingTimer: NodeJS.Timeout | null = null;
     try {
       const ws = new WebSocket('wss://stream.bybit.com/v5/public/spot');
+      bybitSpotWsClient = ws;
       ws.on('open', () => {
         wsStatus.bybit = true;
         for (let i = 0; i < streamSymbols.length; i += 10) {
           const args = streamSymbols.slice(i, i + 10).map(s => `tickers.${s}USDT`);
           ws.send(JSON.stringify({ op: 'subscribe', args }));
         }
+        for (const sym of streamSymbols) {
+          subscribedBybitSpotTickers.add(sym.toUpperCase());
+        }
+        // Re-subscribe any active Spot orderbook symbols
+        for (const obSym of subscribedBybitSpotOrderbooks) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ op: 'subscribe', args: [`orderbook.50.${obSym}USDT`] }));
+          }
+        }
+        // Subscribe to ALL Bybit Spot USDT pairs for real-time 0.1s Filtre & coin updates
+        void seedAndSubscribeAllBybitSpotPairs(ws);
         pingTimer = setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ op: 'ping' }));
           }
-        }, 20000);
+        }, 18000);
       });
       ws.on('message', data => {
         try {
           const msg = JSON.parse(data.toString()) as {
             topic?: string;
+            type?: 'snapshot' | 'delta';
+            ts?: number;
             data?: {
               symbol?: string;
               lastPrice?: string;
+              prevPrice24h?: string;
               price24hPcnt?: string;
               highPrice24h?: string;
               lowPrice24h?: string;
               turnover24h?: string;
+              s?: string;
+              b?: Array<[string, string]>;
+              a?: Array<[string, string]>;
             };
           };
           if (msg.topic?.startsWith('tickers.') && msg.data) {
-            const sym = (msg.data.symbol || msg.topic.replace('tickers.', '')).replace(/USDT$/i, '');
+            const sym = (msg.data.symbol || msg.topic.replace('tickers.', '')).replace(/USDT$/i, '').toUpperCase().trim();
             const last = parseFloat(msg.data.lastPrice || '');
-            if (!Number.isNaN(last) && last > 0) {
+            const prev24h = parseFloat(msg.data.prevPrice24h || '');
+            const rawPcnt = msg.data.price24hPcnt !== undefined ? parseFloat(msg.data.price24hPcnt) * 100 : undefined;
+            const prevRec = bybitSpotAllTickers.get(sym);
+            const effectiveLast = !Number.isNaN(last) && last > 0 ? last : prevRec?.price || 0;
+            const effectivePrev24h = !Number.isNaN(prev24h) && prev24h > 0 ? prev24h : prevRec?.prevPrice24h || 0;
+            const livePct =
+              effectiveLast > 0 && effectivePrev24h > 0
+                ? Number((((effectiveLast - effectivePrev24h) / effectivePrev24h) * 100).toFixed(4))
+                : rawPcnt !== undefined && Number.isFinite(rawPcnt)
+                ? Number(rawPcnt.toFixed(4))
+                : prevRec?.change24hPct ?? 0;
+
+            if (effectiveLast > 0) {
+              const high24h = msg.data.highPrice24h ? parseFloat(msg.data.highPrice24h) : prevRec?.high24h || effectiveLast;
+              const low24h = msg.data.lowPrice24h ? parseFloat(msg.data.lowPrice24h) : prevRec?.low24h || effectiveLast;
+              const turnover24h = msg.data.turnover24h ? parseFloat(msg.data.turnover24h) : prevRec?.turnover24h || 0;
+              bybitSpotAllTickers.set(sym, {
+                symbol: sym,
+                price: effectiveLast,
+                prevPrice24h: effectivePrev24h,
+                change24hPct: livePct,
+                high24h: Number.isFinite(high24h) && high24h > 0 ? high24h : effectiveLast,
+                low24h: Number.isFinite(low24h) && low24h > 0 ? low24h : effectiveLast,
+                turnover24h: Number.isFinite(turnover24h) ? turnover24h : 0,
+                updatedAt: Date.now()
+              });
+              bybitSpotPriceFallbackMap.set(sym, effectiveLast);
+              dirtySpotBatchSymbols.add(sym);
+
               applyExternalTickerUpdate('bybit', sym, {
-                last,
-                pct24h: msg.data.price24hPcnt ? parseFloat(msg.data.price24hPcnt) * 100 : undefined,
-                high24h: msg.data.highPrice24h ? parseFloat(msg.data.highPrice24h) : undefined,
-                low24h: msg.data.lowPrice24h ? parseFloat(msg.data.lowPrice24h) : undefined,
-                volUsd: msg.data.turnover24h ? parseFloat(msg.data.turnover24h) : undefined
+                last: effectiveLast,
+                pct24h: livePct,
+                high24h: Number.isFinite(high24h) && high24h > 0 ? high24h : undefined,
+                low24h: Number.isFinite(low24h) && low24h > 0 ? low24h : undefined,
+                volUsd: Number.isFinite(turnover24h) && turnover24h > 0 ? turnover24h : undefined
               });
             }
+          } else if (msg.topic?.startsWith('orderbook.50.') && msg.data) {
+            const sym = (msg.data.s || msg.topic.replace('orderbook.50.', '')).replace(/USDT$/i, '').toUpperCase().trim();
+            applyBybitSpotOrderbookDelta(sym, msg.type === 'snapshot', msg.data.b || [], msg.data.a || []);
           }
         } catch {
           // ignore malformed frame
@@ -1880,8 +2301,9 @@ function startExchangeWebSockets() {
       });
       const cleanup = () => {
         wsStatus.bybit = false;
+        if (bybitSpotWsClient === ws) bybitSpotWsClient = null;
         if (pingTimer) clearInterval(pingTimer);
-        setTimeout(connectBybit, 2500);
+        setTimeout(connectBybit, 2000);
       };
       ws.on('close', cleanup);
       ws.on('error', () => {
@@ -1893,7 +2315,7 @@ function startExchangeWebSockets() {
       });
     } catch {
       wsStatus.bybit = false;
-      setTimeout(connectBybit, 4000);
+      setTimeout(connectBybit, 3000);
     }
   };
 
@@ -2028,6 +2450,7 @@ function startExchangeWebSockets() {
   connectBybit();
   connectOkx();
   connectBinance();
+  startSpotLiveBroadcastLoop();
 }
 
 async function fetchSpotTickersFromProvider(
@@ -3805,6 +4228,39 @@ export function createSalomaApiApp() {
       }
       next();
     });
+  });
+
+  // Compression gzip légère sur /api/* (hors SSE) pour réseau 3G Madagascar + route /api/ping
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (
+      req.path.startsWith('/api/') &&
+      !req.path.includes('/stream') &&
+      String(req.headers['accept-encoding'] || '').includes('gzip')
+    ) {
+      const origJson = res.json.bind(res);
+      res.json = ((body: unknown) => {
+        try {
+          if (res.headersSent) return origJson(body);
+          const jsonStr = JSON.stringify(body);
+          if (jsonStr && jsonStr.length > 1024) {
+            const gz = zlib.gzipSync(Buffer.from(jsonStr, 'utf8'));
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Content-Encoding', 'gzip');
+            res.setHeader('Vary', 'Accept-Encoding');
+            return res.send(gz);
+          }
+        } catch {
+          // fallback plain JSON
+        }
+        return origJson(body);
+      }) as typeof res.json;
+    }
+    next();
+  });
+
+  app.get('/api/ping', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, ts: Date.now() });
   });
 
   void ensureCoreAppwriteTables().catch(() => {});
@@ -6947,8 +7403,32 @@ export function createSalomaApiApp() {
     source: 'bybit_spot' | 'saloma_fallback';
     pairs: BotExchangePairRow[];
   }> {
+    if (bybitSpotAllTickers.size >= 50) {
+      const livePairs: BotExchangePairRow[] = Array.from(bybitSpotAllTickers.values())
+        .filter(
+          item =>
+            Boolean(item.symbol) &&
+            !BOT3_IGNORED_STABLE_BASES.has(item.symbol) &&
+            item.price > 0
+        )
+        .map(item => ({
+          symbol: item.symbol,
+          pair: `${item.symbol}/USDT`,
+          bybitSymbol: `${item.symbol}USDT`,
+          price: item.price,
+          change24hPct: item.change24hPct,
+          high24h: item.high24h || item.price,
+          low24h: item.low24h || item.price,
+          turnover24h: item.turnover24h || 0
+        }))
+        .sort((a, b) => b.turnover24h - a.turnover24h);
+      if (livePairs.length >= 50) {
+        return { source: 'bybit_spot', pairs: livePairs };
+      }
+    }
+
     const now = Date.now();
-    if (botExchangePairsCache && now - botExchangePairsCache.ts < 1800) {
+    if (botExchangePairsCache && now - botExchangePairsCache.ts < 800) {
       return { source: botExchangePairsCache.source, pairs: botExchangePairsCache.pairs };
     }
 
@@ -7677,12 +8157,33 @@ export function createSalomaApiApp() {
     }
   });
 
+  app.get('/api/spot/live-tick', (req: Request, res: Response) => {
+    const requestedSym = String(req.query.symbol || 'BTC')
+      .toUpperCase()
+      .replace(/\/USDT$/i, '')
+      .replace(/USDT$/i, '')
+      .trim();
+    if (requestedSym && requestedSym !== 'USDT') {
+      ensureBybitSpotSymbolSubscribed(requestedSym);
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    const payload = buildSpotLiveTickPayload(requestedSym || 'BTC');
+    res.json({
+      ok: payload.price > 0,
+      ...payload
+    });
+  });
+
   app.get('/api/spot/bybit-wallet-and-pairs', requireAuth, requireVerified, async (req: AuthedRequest, res: Response) => {
     try {
       const requestedSym = String(req.query.symbol || 'BTC')
         .toUpperCase()
         .replace(/\/USDT$/i, '')
         .trim();
+      const isLight = String(req.query.light || '') === '1';
+      if (requestedSym && requestedSym !== 'USDT') {
+        ensureBybitSpotSymbolSubscribed(requestedSym);
+      }
       const market = await fetchAllBybitSpotPairsForExchange();
       const selectedPair = requestedSym
         ? market.pairs.find(p => p.symbol === requestedSym) || null
@@ -7700,7 +8201,7 @@ export function createSalomaApiApp() {
         ok: true,
         source: market.source,
         pairsCount: market.pairs.length,
-        pairs: market.pairs,
+        pairs: isLight ? [] : market.pairs,
         selectedPair,
         instrumentRule,
         wallet: {
@@ -14641,14 +15142,49 @@ async function startServer() {
   // ========================================================
 
   const httpServer = http.createServer(app);
+  httpServer.keepAliveTimeout = 65000;
+  httpServer.headersTimeout = 66000;
 
   wssPrices = new WebSocketServer({ noServer: true });
   wssPrices.on('connection', ws => {
+    clientSpotSubscriptions.set(ws, { symbol: 'BTC', filterOpen: false, lastSentKey: '' });
+    ensureBybitSpotSymbolSubscribed('BTC');
     try {
       ws.send(JSON.stringify(buildSnapshotPayload()));
+      ws.send(JSON.stringify(buildSpotLiveTickPayload('BTC')));
     } catch {
       // ignore send failure on immediate disconnect
     }
+    ws.on('message', raw => {
+      try {
+        const msg = JSON.parse(raw.toString()) as {
+          type?: string;
+          symbol?: string;
+          filterOpen?: boolean;
+        };
+        if (msg?.type === 'ping') {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+          }
+          return;
+        }
+        if (msg?.type === 'subscribe_spot') {
+          const sym = String(msg.symbol || 'BTC')
+            .toUpperCase()
+            .replace(/\/USDT$/i, '')
+            .replace(/USDT$/i, '')
+            .trim() || 'BTC';
+          const filterOpen = Boolean(msg.filterOpen);
+          clientSpotSubscriptions.set(ws, { symbol: sym, filterOpen, lastSentKey: '' });
+          ensureBybitSpotSymbolSubscribed(sym);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify(buildSpotLiveTickPayload(sym)));
+          }
+        }
+      } catch {
+        // ignore malformed client WS frame
+      }
+    });
   });
 
   httpServer.on('upgrade', (req, socket, head) => {

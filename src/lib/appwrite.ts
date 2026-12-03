@@ -297,6 +297,7 @@ export async function apiRequest<T>(
     adminToken?: string | null;
     timeoutMs?: number;
     _retriedAfterRefresh?: boolean;
+    _retried3G?: boolean;
   } = {}
 ): Promise<T> {
   const headers: Record<string, string> = {
@@ -325,8 +326,9 @@ export async function apiRequest<T>(
     headers['x-admin-token'] = options.adminToken;
   }
 
+  const method = (options.method || 'GET').toUpperCase();
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timeoutMs = options.timeoutMs ?? 15000;
+  const timeoutMs = options.timeoutMs ?? 20000;
   let didTimeout = false;
   const timer =
     controller && timeoutMs > 0
@@ -339,7 +341,7 @@ export async function apiRequest<T>(
   let res: Response;
   try {
     res = await fetch(path, {
-      method: options.method || 'GET',
+      method,
       headers,
       credentials: 'same-origin',
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
@@ -347,16 +349,25 @@ export async function apiRequest<T>(
     });
   } catch {
     if (timer) clearTimeout(timer);
+    if (
+      method === 'GET' &&
+      !options._retried3G &&
+      !path.startsWith('/api/spot/live-tick') &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false)
+    ) {
+      await new Promise(r => setTimeout(r, 350));
+      return apiRequest<T>(path, { ...options, _retried3G: true });
+    }
     if (didTimeout) {
       const timeoutErr: ApiError = new Error(
-        'Délai dépassé (réseau 4G/Wifi lent ou serveur occupé). Veuillez réessayer.'
+        'Délai dépassé (réseau 3G/4G lent ou serveur occupé). Veuillez réessayer.'
       );
       timeoutErr.status = 504;
       timeoutErr.isTimeoutError = true;
       throw timeoutErr;
     }
     const netErr: ApiError = new Error(
-      'Pas de connexion Internet (4G / Wifi). Vérifiez votre réseau et réessayez.'
+      'Pas de connexion Internet (3G / 4G / Wifi). Vérifiez votre réseau et réessayez.'
     );
     netErr.isNetworkError = true;
     throw netErr;

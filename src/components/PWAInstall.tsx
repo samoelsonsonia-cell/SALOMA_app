@@ -60,7 +60,7 @@ export function usePWAInstall() {
   };
 }
 
-export async function checkInternetConnectivity(timeoutMs = 4500): Promise<boolean> {
+export async function checkInternetConnectivity(timeoutMs = 8000): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return false;
   }
@@ -68,23 +68,28 @@ export async function checkInternetConnectivity(timeoutMs = 4500): Promise<boole
     return typeof navigator !== 'undefined' ? navigator.onLine : true;
   }
 
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer =
-    controller && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  const attemptPing = async (ms: number): Promise<boolean> => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller && ms > 0 ? setTimeout(() => controller.abort(), ms) : null;
+    try {
+      const res = await fetch(`/api/ping?t=${Date.now()}`, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache' },
+        signal: controller?.signal
+      });
+      if (timer) clearTimeout(timer);
+      return res.ok || typeof navigator === 'undefined' || navigator.onLine !== false;
+    } catch {
+      if (timer) clearTimeout(timer);
+      return false;
+    }
+  };
 
-  try {
-    await fetch(`/api/security/turnstile?ping=${Date.now()}`, {
-      method: 'GET',
-      cache: 'no-store',
-      headers: { 'Cache-Control': 'no-cache' },
-      signal: controller?.signal
-    });
-    if (timer) clearTimeout(timer);
-    return typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
-  } catch {
-    if (timer) clearTimeout(timer);
-    return false;
-  }
+  if (await attemptPing(timeoutMs)) return true;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+  // Retry once on transient 3G latency spike before declaring offline
+  return attemptPing(timeoutMs);
 }
 
 export function useOnlineStatus() {
@@ -94,17 +99,30 @@ export function useOnlineStatus() {
 
   useEffect(() => {
     let active = true;
+    let consecutiveFailCount = 0;
 
     const verifyOnline = async () => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        consecutiveFailCount++;
         if (active) setIsOnline(false);
         return;
       }
-      const ok = await checkInternetConnectivity(4000);
-      if (active) setIsOnline(ok);
+      const ok = await checkInternetConnectivity(8000);
+      if (!active) return;
+      if (ok) {
+        consecutiveFailCount = 0;
+        setIsOnline(true);
+      } else {
+        consecutiveFailCount++;
+        if (consecutiveFailCount >= 2) {
+          setIsOnline(false);
+        }
+      }
     };
 
     const handleOnline = () => {
+      consecutiveFailCount = 0;
+      if (active) setIsOnline(true);
       void verifyOnline();
     };
     const handleOffline = () => {
@@ -119,7 +137,7 @@ export function useOnlineStatus() {
     void verifyOnline();
     const pollTimer = setInterval(() => {
       void verifyOnline();
-    }, 15000);
+    }, 25000);
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);

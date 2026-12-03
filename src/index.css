@@ -131,3 +131,33 @@
   transform-origin: center;
 }
 
+/* Mode léger 3G Madagascar : zéro blur GPU lourd, zéro animation décorative */
+.saloma-3g-light .blur-3xl,
+.saloma-3g-light .blur-2xl {
+  display: none !important;
+}
+
+.saloma-3g-light [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.saloma-3g-light .animate-pulse-glow,
+.saloma-3g-light .animate-pulse,
+.saloma-3g-light .bot3-breathe,
+.saloma-3g-light .bot3-head-nod,
+.saloma-3g-light .bot3-key-tap,
+.saloma-3g-light .bot3-smile-bounce,
+.saloma-3g-light .bot3-zzz-1,
+.saloma-3g-light .bot3-zzz-2,
+.saloma-3g-light .bot3-zzz-3,
+.saloma-3g-light .bot3-steam-1,
+.saloma-3g-light .bot3-steam-2,
+.saloma-3g-light .bot3-blink {
+  animation: none !important;
+}
+
+.saloma-3g-light * {
+  transition-duration: 0ms !important;
+}
+

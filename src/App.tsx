@@ -91,6 +91,9 @@ import {
   fetchSalomaMarketPrices,
   mergeSalomaMarketPrices,
   subscribeToPricesWebSocket,
+  subscribeSpotLiveStream,
+  fetchSpotLiveTick,
+  type SpotLiveTickPayload,
   formatCoinPrice,
   TEST_MIN_USD,
   MIN_DEPOSIT_USD,
@@ -475,7 +478,7 @@ export default function App() {
   const [offlineBlocked, setOfflineBlocked] = useState<boolean>(false);
 
   const ensureOnlineOrBlock = useCallback(async (): Promise<boolean> => {
-    const ok = await checkInternetConnectivity(3500);
+    const ok = await checkInternetConnectivity(8000);
     if (!ok) {
       setIsOnline(false);
       setOfflineBlocked(true);
@@ -557,6 +560,10 @@ export default function App() {
     fetchedAt: string;
   };
   const [bybitSpotPairs, setBybitSpotPairs] = useState<SpotBybitPairItem[]>([]);
+  const bybitSpotPairsCountRef = useRef<number>(0);
+  bybitSpotPairsCountRef.current = bybitSpotPairs.length;
+  const [spotLiveFeed, setSpotLiveFeed] = useState<SpotLiveTickPayload | null>(null);
+  const selectedCoinSymbolRef = useRef<string>('BTC');
   const [spotInstrumentRule, setSpotInstrumentRule] = useState<SpotInstrumentRule | null>(null);
   const [bybitSpotWallet, setBybitSpotWallet] = useState<{
     loading: boolean;
@@ -777,6 +784,45 @@ export default function App() {
         if (rafId === null && typeof window !== 'undefined') {
           rafId = window.requestAnimationFrame(flushPendingTicks);
         }
+      },
+      onSpotLive: payload => {
+        if (!mounted) return;
+        isWsLiveRef.current = true;
+        setIsWsLive(true);
+        if (payload.symbol.toUpperCase() === selectedCoinSymbolRef.current) {
+          setSpotLiveFeed(prev => {
+            if (
+              prev &&
+              prev.symbol === payload.symbol &&
+              prev.price === payload.price &&
+              prev.changePct === payload.changePct &&
+              prev.buyerPct === payload.buyerPct &&
+              prev.sellerPct === payload.sellerPct
+            ) {
+              return prev;
+            }
+            return payload;
+          });
+        }
+      },
+      onSpotBatch: items => {
+        if (!mounted || items.length === 0) return;
+        const updates = new Map<string, { price: number; pct: number }>();
+        for (const [sym, p, pct] of items) {
+          updates.set(String(sym).toUpperCase(), { price: Number(p), pct: Number(pct) });
+        }
+        setBybitSpotPairs(prev => {
+          if (prev.length === 0) return prev;
+          let changed = false;
+          const next = prev.map(pair => {
+            const u = updates.get(pair.symbol.toUpperCase());
+            if (!u) return pair;
+            if (pair.price === u.price && pair.change24hPct === u.pct) return pair;
+            changed = true;
+            return { ...pair, price: u.price, change24hPct: u.pct };
+          });
+          return changed ? next : prev;
+        });
       },
       onStatusChange: online => {
         if (!mounted) return;
@@ -1443,7 +1489,11 @@ export default function App() {
       setActiveTab('trading');
       showToast(`Bienvenue ${res.user.nom} !`);
     } catch (err) {
-      if ((err as ApiError)?.isNetworkError) {
+      if (
+        (err as ApiError)?.isNetworkError &&
+        typeof navigator !== 'undefined' &&
+        navigator.onLine === false
+      ) {
         setIsOnline(false);
         setOfflineBlocked(true);
       }
@@ -2308,7 +2358,7 @@ export default function App() {
     activeTab === 'trading' && tradeStrategyChoice === 'MANUEL' && tradingModeType === 'SPOT';
 
   const spotFilteredPairsDropdown = useMemo(() => {
-    const sourceList = allBybitSpotCoins.length > 0 ? allBybitSpotCoins : coins;
+    const sourceList = bybitSpotPairs.length > 0 ? allBybitSpotCoins : [];
     const q = coinSearchTerm.trim().toLowerCase();
     if (!q) return sourceList;
     return sourceList.filter(
@@ -2317,22 +2367,24 @@ export default function App() {
         c.name.toLowerCase().includes(q) ||
         `${c.symbol.toLowerCase()}/usdt`.includes(q)
     );
-  }, [allBybitSpotCoins, coins, coinSearchTerm]);
+  }, [bybitSpotPairs.length, allBybitSpotCoins, coinSearchTerm]);
 
   const spotSortedFilterCoins = useMemo(() => {
-    const sourceList = allBybitSpotCoins.length > 0 ? allBybitSpotCoins : coins;
+    const sourceList = bybitSpotPairs.length > 0 ? allBybitSpotCoins : [];
     return [...sourceList]
       .filter(c => c.symbol.toUpperCase() !== 'USDT' && c.price > 0)
       .sort((a, b) => a.change24h - b.change24h);
-  }, [allBybitSpotCoins, coins]);
+  }, [bybitSpotPairs.length, allBybitSpotCoins]);
 
   const refreshBybitSpotData = useCallback(
-    async (silent = false) => {
+    async (silent = false, forceFullPairs = false) => {
       if (!sessionToken) return;
       if (!silent) {
         setBybitSpotWallet(prev => ({ ...prev, loading: true }));
       }
       try {
+        const lightParam =
+          !forceFullPairs && silent && bybitSpotPairsCountRef.current > 0 ? '&light=1' : '';
         const res = await apiRequest<{
           ok: boolean;
           pairs?: SpotBybitPairItem[];
@@ -2345,10 +2397,13 @@ export default function App() {
             coins: Array<{ coin: string; qty: number; usdtValue: number }>;
             error: string | null;
           };
-        }>(`/api/spot/bybit-wallet-and-pairs?symbol=${encodeURIComponent(selectedCoin.symbol)}`, {
-          token: sessionToken,
-          timeoutMs: 9000
-        });
+        }>(
+          `/api/spot/bybit-wallet-and-pairs?symbol=${encodeURIComponent(selectedCoin.symbol)}${lightParam}`,
+          {
+            token: sessionToken,
+            timeoutMs: 12000
+          }
+        );
         if (Array.isArray(res?.pairs) && res.pairs.length > 0) {
           setBybitSpotPairs(res.pairs);
         }
@@ -2378,16 +2433,70 @@ export default function App() {
   useEffect(() => {
     if (!sessionToken) return;
     if (isManualSpotView) {
-      void refreshBybitSpotData(false);
+      void refreshBybitSpotData(bybitSpotPairsCountRef.current > 0);
       const timer = setInterval(() => {
         void refreshBybitSpotData(true);
       }, 10_000);
       return () => clearInterval(timer);
     }
     if (bybitSpotPairs.length === 0) {
-      void refreshBybitSpotData(true);
+      void refreshBybitSpotData(true, true);
     }
   }, [isManualSpotView, sessionToken, bybitSpotPairs.length, refreshBybitSpotData]);
+
+  useEffect(() => {
+    const sym = selectedCoin.symbol.toUpperCase().trim();
+    selectedCoinSymbolRef.current = sym;
+    if (!sym || sym === 'USDT') return;
+
+    subscribeSpotLiveStream(sym, isManualSpotView && spotFilterOpen);
+
+    let cancelled = false;
+    let inFlight = false;
+    const pullLiveTickOnce = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const tick = await fetchSpotLiveTick(sym);
+        if (!cancelled && tick && tick.symbol.toUpperCase() === sym) {
+          setSpotLiveFeed(prev => {
+            if (
+              prev &&
+              prev.symbol === tick.symbol &&
+              prev.price === tick.price &&
+              prev.changePct === tick.changePct &&
+              prev.buyerPct === tick.buyerPct &&
+              prev.sellerPct === tick.sellerPct
+            ) {
+              return prev;
+            }
+            return tick;
+          });
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void pullLiveTickOnce();
+
+    if (!isManualSpotView) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const fallbackPoll = setInterval(() => {
+      if (!isWsLiveRef.current) {
+        void pullLiveTickOnce();
+      }
+    }, 100);
+
+    return () => {
+      cancelled = true;
+      clearInterval(fallbackPoll);
+    };
+  }, [selectedCoin.symbol, isManualSpotView, spotFilterOpen]);
 
   useEffect(() => {
     if (!sessionToken || !isManualSpotView) return;
@@ -2524,16 +2633,35 @@ export default function App() {
     [bybitSpotPairs, selectedCoin.symbol]
   );
 
+  const activeSpotLiveTick = useMemo(() => {
+    if (
+      spotLiveFeed &&
+      spotLiveFeed.symbol.toUpperCase() === selectedCoin.symbol.toUpperCase() &&
+      spotLiveFeed.price > 0
+    ) {
+      return spotLiveFeed;
+    }
+    return null;
+  }, [spotLiveFeed, selectedCoin.symbol]);
+
+  const spotHasLiveData = Boolean(
+    activeSpotLiveTick || (spotLivePair && spotLivePair.price > 0)
+  );
+
   const spotRealPrice = useMemo(() => {
-    const raw =
-      spotLivePair && spotLivePair.price > 0 ? spotLivePair.price : selectedCoin.price;
+    const raw = activeSpotLiveTick
+      ? activeSpotLiveTick.price
+      : spotLivePair && spotLivePair.price > 0
+      ? spotLivePair.price
+      : 0;
+    if (!Number.isFinite(raw) || raw <= 0) return 0;
     return activeSpotRule?.tickSize
       ? roundPriceToBybitTick(raw, activeSpotRule.tickSize) || raw
       : raw;
-  }, [spotLivePair, selectedCoin.price, activeSpotRule, roundPriceToBybitTick]);
+  }, [activeSpotLiveTick, spotLivePair, activeSpotRule, roundPriceToBybitTick]);
 
   const spotRealPriceText = useMemo(() => {
-    if (!Number.isFinite(spotRealPrice) || spotRealPrice <= 0) return '0.0000';
+    if (!Number.isFinite(spotRealPrice) || spotRealPrice <= 0) return '...';
     if (activeSpotRule?.tickSize) {
       const dec = countStepDecimals(activeSpotRule.tickSize, 4);
       return spotRealPrice.toFixed(dec);
@@ -2541,14 +2669,23 @@ export default function App() {
     return spotRealPrice < 0.01 ? spotRealPrice.toFixed(8) : spotRealPrice.toFixed(4);
   }, [spotRealPrice, activeSpotRule, countStepDecimals]);
 
-  const spotLiveChangePctNow = useMemo(
-    () => Number((spotLivePair ? spotLivePair.change24hPct : selectedCoin.change24h).toFixed(2)),
-    [spotLivePair, selectedCoin.change24h]
-  );
-  const spotPctNowFormatted = useMemo(
-    () => `${spotLiveChangePctNow >= 0 ? '+' : ''}${spotLiveChangePctNow.toFixed(2)}%`,
-    [spotLiveChangePctNow]
-  );
+  const spotLiveChangePctNow = useMemo(() => {
+    if (activeSpotLiveTick) {
+      return Number(activeSpotLiveTick.changePct.toFixed(4));
+    }
+    if (spotLivePair && spotLivePair.price > 0) {
+      return Number(spotLivePair.change24hPct.toFixed(4));
+    }
+    return 0;
+  }, [activeSpotLiveTick, spotLivePair]);
+
+  const spotPctNowFormatted = useMemo(() => {
+    if (!spotHasLiveData) return '...';
+    return `${spotLiveChangePctNow >= 0 ? '+' : ''}${spotLiveChangePctNow.toFixed(4)}%`;
+  }, [spotHasLiveData, spotLiveChangePctNow]);
+
+  const spotBuyersPct = activeSpotLiveTick ? activeSpotLiveTick.buyerPct : 50;
+  const spotSellersPct = activeSpotLiveTick ? activeSpotLiveTick.sellerPct : 50;
 
   const spotQtyDecimals = useMemo(
     () => (activeSpotRule?.qtyStep ? countStepDecimals(activeSpotRule.qtyStep, 6) : 6),
@@ -3294,7 +3431,11 @@ export default function App() {
         );
         return true;
       } catch (err) {
-        if ((err as ApiError)?.isNetworkError) {
+        if (
+          (err as ApiError)?.isNetworkError &&
+          typeof navigator !== 'undefined' &&
+          navigator.onLine === false
+        ) {
           setIsOnline(false);
           setOfflineBlocked(true);
         }
@@ -3601,7 +3742,11 @@ export default function App() {
       setSwapAmountInput('');
       showToast('✓ Échange réussi');
     } catch (err) {
-      if ((err as ApiError)?.isNetworkError) {
+      if (
+        (err as ApiError)?.isNetworkError &&
+        typeof navigator !== 'undefined' &&
+        navigator.onLine === false
+      ) {
         setIsOnline(false);
         setOfflineBlocked(true);
       }
@@ -5290,20 +5435,25 @@ export default function App() {
               <span className="text-[10px] text-purple-300 font-medium truncate max-w-[90px]">{currentCoin.name}</span>
             </div>
             <span className="text-xs font-mono font-bold text-purple-200">
-              ${formatCoinPrice(currentCoin.price)}
+              {spotPairsCount !== undefined
+                ? spotHasLiveData
+                  ? `${spotRealPriceText} USDT`
+                  : '...'
+                : `$${formatCoinPrice(currentCoin.price)}`}
             </span>
           </div>
         </div>
         <div className="flex items-center gap-2">
           <span
             className={`text-[11px] font-mono font-bold px-2 py-0.5 rounded-md ${
-              currentCoin.change24h >= 0
+              (spotPairsCount !== undefined ? spotLiveChangePctNow : currentCoin.change24h) >= 0
                 ? 'bg-emerald-500/20 text-emerald-400'
                 : 'bg-rose-500/20 text-rose-400'
             }`}
           >
-            {currentCoin.change24h >= 0 ? '+' : ''}
-            {currentCoin.change24h}%
+            {spotPairsCount !== undefined
+              ? spotPctNowFormatted
+              : `${currentCoin.change24h >= 0 ? '+' : ''}${currentCoin.change24h}%`}
           </span>
           <ChevronDown className={`w-4 h-4 text-purple-300 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
         </div>
@@ -5354,12 +5504,16 @@ export default function App() {
                         </>
                       )}
                     </span>
-                    <span className="text-[10px] opacity-80 font-mono">${formatCoinPrice(coin.price)}</span>
+                    <span className="text-[10px] opacity-80 font-mono">
+                      {spotPairsCount !== undefined
+                        ? `${coin.price < 0.01 ? coin.price.toFixed(8) : coin.price.toFixed(4)} USDT`
+                        : `$${formatCoinPrice(coin.price)}`}
+                    </span>
                   </div>
                 </div>
                 <span className={`text-[10px] font-mono font-bold ${coin.change24h >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                   {coin.change24h >= 0 ? '+' : ''}
-                  {coin.change24h}%
+                  {spotPairsCount !== undefined ? Number(coin.change24h || 0).toFixed(4) : coin.change24h}%
                 </span>
               </div>
             ))}
@@ -5383,7 +5537,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#150D2E] text-slate-100 flex flex-col justify-between selection:bg-[#7C3AED] selection:text-white relative">
+    <div className="saloma-3g-light min-h-screen bg-[#150D2E] text-slate-100 flex flex-col justify-between selection:bg-[#7C3AED] selection:text-white relative">
       {/* VIOLET GLOW AMBIENT */}
       <div className="fixed top-0 left-1/2 -translate-x-1/2 w-[580px] h-[340px] bg-gradient-to-b from-[#7C3AED]/35 via-[#8B5CF6]/15 to-transparent blur-3xl pointer-events-none z-0" />
 
@@ -7066,35 +7220,41 @@ export default function App() {
                           </button>
                         </div>
                         <div className="max-h-60 overflow-y-auto space-y-1 pr-1">
-                          {spotSortedFilterCoins.map(c => {
-                            const pctVal = Number(c.change24h || 0);
-                            const priceStr =
-                              c.price < 0.01 ? c.price.toFixed(8) : c.price.toFixed(4);
-                            return (
-                              <button
-                                key={c.id}
-                                type="button"
-                                onClick={() => {
-                                  setSelectedCoinId(c.id);
-                                  setSpotFilterOpen(false);
-                                }}
-                                className={`w-full text-left px-2.5 py-1.5 rounded-xl font-mono text-[11px] flex items-center justify-between gap-2 transition ${
-                                  selectedCoin.symbol.toUpperCase() === c.symbol.toUpperCase()
-                                    ? 'bg-[#7C3AED] text-white'
-                                    : 'bg-[#150D2E] hover:bg-[#23154D] text-purple-100'
-                                }`}
-                              >
-                                <span className="truncate font-bold">
-                                  {c.symbol}{' '}
-                                  <span className={pctVal < 0 ? 'text-rose-400' : 'text-emerald-400'}>
-                                    {pctVal >= 0 ? '+' : ''}
-                                    {pctVal.toFixed(2)}%
-                                  </span>{' '}
-                                  - Prix: {priceStr}$ - vs USDT MAINTENANT
-                                </span>
-                              </button>
-                            );
-                          })}
+                          {spotSortedFilterCoins.length === 0 ? (
+                            <div className="text-center py-3 text-[11px] font-mono text-purple-300">
+                              Chargement du direct USDT...
+                            </div>
+                          ) : (
+                            spotSortedFilterCoins.map(c => {
+                              const pctVal = Number(c.change24h || 0);
+                              const priceStr =
+                                c.price < 0.01 ? c.price.toFixed(8) : c.price.toFixed(4);
+                              return (
+                                <button
+                                  key={c.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedCoinId(c.id);
+                                    setSpotFilterOpen(false);
+                                  }}
+                                  className={`w-full text-left px-2.5 py-1.5 rounded-xl font-mono text-[11px] flex items-center justify-between gap-2 transition ${
+                                    selectedCoin.symbol.toUpperCase() === c.symbol.toUpperCase()
+                                      ? 'bg-[#7C3AED] text-white'
+                                      : 'bg-[#150D2E] hover:bg-[#23154D] text-purple-100'
+                                  }`}
+                                >
+                                  <span className="truncate font-bold">
+                                    {c.symbol}{' '}
+                                    <span className={pctVal < 0 ? 'text-rose-400' : 'text-emerald-400'}>
+                                      {pctVal >= 0 ? '+' : ''}
+                                      {pctVal.toFixed(4)}%
+                                    </span>{' '}
+                                    - Prix: {priceStr} USDT - vs USDT MAINTENANT
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
                         </div>
                       </div>
                     )}
@@ -7182,7 +7342,12 @@ export default function App() {
                       })}
                     </svg>
                     <div className="absolute right-2 top-2 bg-[#7C3AED] text-white text-[10px] font-mono font-bold px-2 py-0.5 rounded shadow">
-                      {selectedTimeframe}: ${formatCoinPrice(selectedCoin.price)}
+                      {selectedTimeframe}:{' '}
+                      {isManualSpotView
+                        ? spotHasLiveData
+                          ? `${spotRealPriceText} USDT`
+                          : '...'
+                        : `$${formatCoinPrice(selectedCoin.price)}`}
                     </div>
                   </div>
                 </div>
@@ -7212,7 +7377,11 @@ export default function App() {
                         </button>
                       </div>
                       <span className="text-2xl font-black text-white font-mono">
-                        ${formatCoinPrice(selectedCoin.price)}
+                        {isManualSpotView
+                          ? spotHasLiveData
+                            ? `${spotRealPriceText} USDT`
+                            : '...'
+                          : `$${formatCoinPrice(selectedCoin.price)}`}
                       </span>
                     </div>
                     {tradingModeType === 'SPOT' && tradeStrategyChoice === 'MANUEL' ? (
@@ -7684,10 +7853,7 @@ export default function App() {
                       )}
 
                       {tradingModeType === 'SPOT' && (() => {
-                        const liveSpot = bybitSpotPairs.find(
-                          p => p.symbol.toUpperCase() === selectedCoin.symbol.toUpperCase()
-                        );
-                        const realPct24h = liveSpot ? liveSpot.change24hPct : selectedCoin.change24h;
+                        const realPct24h = spotLiveChangePctNow;
                         const isPos = realPct24h >= 0;
                         const barHalfPct = Math.min(50, Math.max(3, Math.abs(realPct24h) * 2.5));
                         return (
@@ -7699,8 +7865,7 @@ export default function App() {
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-purple-300">% Réel vs USDT:</span>
                               <span className={`font-black ${isPos ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                {isPos ? '+' : ''}
-                                {realPct24h.toFixed(2)}%
+                                {spotPctNowFormatted}
                               </span>
                             </div>
                             <div className="flex items-center gap-1.5 pt-0.5">
@@ -7709,12 +7874,12 @@ export default function App() {
                                 <div className="absolute left-1/2 top-0 bottom-0 w-px bg-purple-400/50 z-10" />
                                 {isPos ? (
                                   <div
-                                    className="absolute top-0 bottom-0 left-1/2 bg-emerald-500 transition-all duration-300 rounded-r-full"
+                                    className="absolute top-0 bottom-0 left-1/2 bg-emerald-500 rounded-r-full"
                                     style={{ width: `${barHalfPct}%` }}
                                   />
                                 ) : (
                                   <div
-                                    className="absolute top-0 bottom-0 right-1/2 bg-rose-500 transition-all duration-300 rounded-l-full"
+                                    className="absolute top-0 bottom-0 right-1/2 bg-rose-500 rounded-l-full"
                                     style={{ width: `${barHalfPct}%` }}
                                   />
                                 )}
@@ -7739,15 +7904,36 @@ export default function App() {
                               type="button"
                               disabled={tradeSubmitting || !isSpotBybitReady}
                               onClick={() => void handleExecuteSpotOrder('BUY')}
-                              className="py-2.5 px-1.5 rounded-2xl bg-gradient-to-br from-emerald-600 to-emerald-500 text-white font-black shadow flex flex-col items-center justify-center text-center active:scale-95 transition disabled:opacity-45 disabled:cursor-not-allowed"
+                              className="py-2.5 px-1.5 rounded-2xl bg-gradient-to-br from-emerald-600 to-emerald-500 text-white font-black shadow flex flex-col items-center justify-between text-center active:scale-95 transition disabled:opacity-45 disabled:cursor-not-allowed"
                             >
                               <span className="flex items-center gap-1 text-xs">
                                 <TrendingUp className="w-3.5 h-3.5 shrink-0" />
                                 <span>BUY</span>
                               </span>
                               <span className="text-[9px] font-mono leading-tight mt-1 opacity-95 break-words w-full">
-                                BUY {selectedCoin.symbol} - Prix: {spotRealPriceText}$ - % vs USDT: {spotPctNowFormatted} - MAINTENANT
+                                BUY {selectedCoin.symbol} - Prix: {spotRealPriceText} USDT - % vs USDT: {spotPctNowFormatted} - MAINTENANT
                               </span>
+                              <div className="w-full mt-1.5 p-1 rounded-lg bg-[#0D0720]/85 border border-white/25 space-y-0.5">
+                                <div className="flex items-center justify-between text-[8px] font-mono leading-none">
+                                  <span className="text-emerald-300 font-black">Ach {spotBuyersPct.toFixed(0)}%</span>
+                                  <span className="text-rose-300 font-black">Ven {spotSellersPct.toFixed(0)}%</span>
+                                </div>
+                                <div className="w-full h-2 rounded-full bg-rose-500 overflow-hidden flex">
+                                  <div
+                                    className="h-full bg-emerald-400"
+                                    style={{ width: `${Math.max(4, Math.min(96, spotBuyersPct))}%` }}
+                                  />
+                                </div>
+                                <div className="text-[8px] font-mono font-black leading-none pt-0.5">
+                                  {spotBuyersPct > spotSellersPct ? (
+                                    <span className="text-emerald-300">+ Acheteurs</span>
+                                  ) : spotSellersPct > spotBuyersPct ? (
+                                    <span className="text-rose-300">+ Vendeurs</span>
+                                  ) : (
+                                    <span className="text-purple-200">50 / 50</span>
+                                  )}
+                                </div>
+                              </div>
                             </button>
 
                             <button
@@ -7767,15 +7953,36 @@ export default function App() {
                               type="button"
                               disabled={tradeSubmitting || !isSpotBybitReady}
                               onClick={() => void handleExecuteSpotOrder('SELL')}
-                              className="py-2.5 px-1.5 rounded-2xl bg-gradient-to-br from-rose-600 to-rose-500 text-white font-black shadow flex flex-col items-center justify-center text-center active:scale-95 transition disabled:opacity-45 disabled:cursor-not-allowed"
+                              className="py-2.5 px-1.5 rounded-2xl bg-gradient-to-br from-rose-600 to-rose-500 text-white font-black shadow flex flex-col items-center justify-between text-center active:scale-95 transition disabled:opacity-45 disabled:cursor-not-allowed"
                             >
                               <span className="flex items-center gap-1 text-xs">
                                 <TrendingDown className="w-3.5 h-3.5 shrink-0" />
                                 <span>SELL</span>
                               </span>
                               <span className="text-[9px] font-mono leading-tight mt-1 opacity-95 break-words w-full">
-                                SELL {selectedCoin.symbol} - Prix: {spotRealPriceText}$ - % vs USDT: {spotPctNowFormatted} - MAINTENANT
+                                SELL {selectedCoin.symbol} - Prix: {spotRealPriceText} USDT - % vs USDT: {spotPctNowFormatted} - MAINTENANT
                               </span>
+                              <div className="w-full mt-1.5 p-1 rounded-lg bg-[#0D0720]/85 border border-white/25 space-y-0.5">
+                                <div className="flex items-center justify-between text-[8px] font-mono leading-none">
+                                  <span className="text-emerald-300 font-black">Ach {spotBuyersPct.toFixed(0)}%</span>
+                                  <span className="text-rose-300 font-black">Ven {spotSellersPct.toFixed(0)}%</span>
+                                </div>
+                                <div className="w-full h-2 rounded-full bg-rose-500 overflow-hidden flex">
+                                  <div
+                                    className="h-full bg-emerald-400"
+                                    style={{ width: `${Math.max(4, Math.min(96, spotBuyersPct))}%` }}
+                                  />
+                                </div>
+                                <div className="text-[8px] font-mono font-black leading-none pt-0.5">
+                                  {spotBuyersPct > spotSellersPct ? (
+                                    <span className="text-emerald-300">+ Acheteurs</span>
+                                  ) : spotSellersPct > spotBuyersPct ? (
+                                    <span className="text-rose-300">+ Vendeurs</span>
+                                  ) : (
+                                    <span className="text-purple-200">50 / 50</span>
+                                  )}
+                                </div>
+                              </div>
                             </button>
                           </div>
 

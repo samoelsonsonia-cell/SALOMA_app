@@ -1562,6 +1562,20 @@ export function mergeSalomaMarketPrices(
   });
 }
 
+export interface SpotLiveTickPayload {
+  symbol: string;
+  price: number;
+  prevPrice24h: number;
+  changePct: number;
+  buyerPct: number;
+  sellerPct: number;
+  bidUsdt: number;
+  askUsdt: number;
+  bestBid: number;
+  bestAsk: number;
+  ts: number;
+}
+
 export interface PriceStreamHandlers {
   onSnapshot: (payload: {
     coins: BackendPublicCoin[];
@@ -1576,7 +1590,75 @@ export interface PriceStreamHandlers {
     wsOnline: boolean;
     updatedAt: number;
   }) => void;
+  onSpotLive?: (payload: SpotLiveTickPayload) => void;
+  onSpotBatch?: (items: Array<[string, number, number]>) => void;
   onStatusChange?: (connected: boolean) => void;
+}
+
+let activeSharedPriceWs: WebSocket | null = null;
+let latestSpotSubscription: { symbol: string; filterOpen: boolean } = {
+  symbol: 'BTC',
+  filterOpen: false
+};
+
+export function subscribeSpotLiveStream(symbol: string, filterOpen = false): void {
+  const cleanSym =
+    String(symbol || 'BTC')
+      .toUpperCase()
+      .replace(/\/USDT$/i, '')
+      .replace(/USDT$/i, '')
+      .trim() || 'BTC';
+  latestSpotSubscription = { symbol: cleanSym, filterOpen };
+  if (activeSharedPriceWs && activeSharedPriceWs.readyState === WebSocket.OPEN) {
+    try {
+      activeSharedPriceWs.send(
+        JSON.stringify({
+          type: 'subscribe_spot',
+          symbol: cleanSym,
+          filterOpen
+        })
+      );
+    } catch {
+      // ignore send error during reconnect
+    }
+  }
+}
+
+export async function fetchSpotLiveTick(symbol: string): Promise<SpotLiveTickPayload | null> {
+  const cleanSym =
+    String(symbol || 'BTC')
+      .toUpperCase()
+      .replace(/\/USDT$/i, '')
+      .replace(/USDT$/i, '')
+      .trim() || 'BTC';
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 3500) : null;
+  try {
+    const res = await fetch(`/api/spot/live-tick?symbol=${encodeURIComponent(cleanSym)}`, {
+      cache: 'no-store',
+      signal: controller?.signal
+    });
+    if (timer) clearTimeout(timer);
+    if (!res.ok) return null;
+    const data = (await res.json()) as Partial<SpotLiveTickPayload> & { ok?: boolean };
+    if (!data || typeof data.price !== 'number' || data.price <= 0) return null;
+    return {
+      symbol: data.symbol || cleanSym,
+      price: data.price,
+      prevPrice24h: Number(data.prevPrice24h || 0),
+      changePct: Number(data.changePct || 0),
+      buyerPct: Number(data.buyerPct ?? 50),
+      sellerPct: Number(data.sellerPct ?? 50),
+      bidUsdt: Number(data.bidUsdt || 0),
+      askUsdt: Number(data.askUsdt || 0),
+      bestBid: Number(data.bestBid || 0),
+      bestAsk: Number(data.bestAsk || 0),
+      ts: Number(data.ts || Date.now())
+    };
+  } catch {
+    if (timer) clearTimeout(timer);
+    return null;
+  }
 }
 
 export function subscribeToPricesWebSocket(handlers: PriceStreamHandlers): () => void {
@@ -1587,42 +1669,111 @@ export function subscribeToPricesWebSocket(handlers: PriceStreamHandlers): () =>
   let closed = false;
   let ws: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  let retryDelayMs = 1500;
-  let consecutiveFailures = 0;
+  let pingTimer: ReturnType<typeof setInterval> | null = null;
+  let retryDelayMs = 800;
+
+  const scheduleReconnect = (immediate = false) => {
+    if (closed) return;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    const delay = immediate ? 150 : retryDelayMs;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delay);
+    if (!immediate) {
+      retryDelayMs = Math.min(Math.round(retryDelayMs * 1.6), 8000);
+    }
+  };
 
   const connect = () => {
     if (closed) return;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${protocol}//${window.location.host}/ws/prices`;
     try {
       ws = new WebSocket(url);
     } catch {
       handlers.onStatusChange?.(false);
-      consecutiveFailures++;
-      if (consecutiveFailures <= 4) {
-        reconnectTimer = setTimeout(connect, retryDelayMs);
-        retryDelayMs = Math.min(retryDelayMs * 2, 30000);
-      }
+      scheduleReconnect(false);
       return;
     }
 
     ws.onopen = () => {
-      consecutiveFailures = 0;
-      retryDelayMs = 1500;
+      activeSharedPriceWs = ws;
+      retryDelayMs = 800;
       handlers.onStatusChange?.(true);
+      try {
+        ws?.send(
+          JSON.stringify({
+            type: 'subscribe_spot',
+            symbol: latestSpotSubscription.symbol,
+            filterOpen: latestSpotSubscription.filterOpen
+          })
+        );
+      } catch {
+        // ignore initial subscribe send failure
+      }
+      if (pingTimer) clearInterval(pingTimer);
+      pingTimer = setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'ping' }));
+          } catch {
+            // ignore ping failure
+          }
+        }
+      }, 15000);
     };
 
     ws.onmessage = ev => {
       try {
         const msg = JSON.parse(String(ev.data)) as {
-          type?: 'snapshot' | 'tick';
+          type?: 'snapshot' | 'tick' | 'spot_live' | 'spot_batch' | 'pong';
           coins?: BackendPublicCoin[];
           coin?: BackendPublicCoin;
           activeExchange?: 'BYBIT' | 'OKX' | 'BINANCE';
           wsOnline?: boolean;
           salomaFees?: PublicSalomaFees;
           updatedAt?: number;
+          symbol?: string;
+          price?: number;
+          prevPrice24h?: number;
+          changePct?: number;
+          buyerPct?: number;
+          sellerPct?: number;
+          bidUsdt?: number;
+          askUsdt?: number;
+          bestBid?: number;
+          bestAsk?: number;
+          ts?: number;
+          items?: Array<[string, number, number]>;
         };
+        if (msg.type === 'pong') return;
+        if (msg.type === 'spot_live' && msg.symbol && typeof msg.price === 'number' && msg.price > 0) {
+          handlers.onSpotLive?.({
+            symbol: msg.symbol,
+            price: msg.price,
+            prevPrice24h: Number(msg.prevPrice24h || 0),
+            changePct: Number(msg.changePct || 0),
+            buyerPct: Number(msg.buyerPct ?? 50),
+            sellerPct: Number(msg.sellerPct ?? 50),
+            bidUsdt: Number(msg.bidUsdt || 0),
+            askUsdt: Number(msg.askUsdt || 0),
+            bestBid: Number(msg.bestBid || 0),
+            bestAsk: Number(msg.bestAsk || 0),
+            ts: Number(msg.ts || Date.now())
+          });
+          return;
+        }
+        if (msg.type === 'spot_batch' && Array.isArray(msg.items)) {
+          handlers.onSpotBatch?.(msg.items);
+          return;
+        }
         if (msg.type === 'snapshot' && Array.isArray(msg.coins)) {
           handlers.onSnapshot({
             coins: msg.coins,
@@ -1649,20 +1800,44 @@ export function subscribeToPricesWebSocket(handlers: PriceStreamHandlers): () =>
     };
 
     ws.onclose = () => {
+      if (activeSharedPriceWs === ws) activeSharedPriceWs = null;
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      ws = null;
       handlers.onStatusChange?.(false);
-      consecutiveFailures++;
-      if (!closed && consecutiveFailures <= 5) {
-        reconnectTimer = setTimeout(connect, retryDelayMs);
-        retryDelayMs = Math.min(retryDelayMs * 2, 30000);
+      if (!closed) {
+        scheduleReconnect(false);
       }
     };
   };
 
+  const handleOnline = () => {
+    retryDelayMs = 800;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      scheduleReconnect(true);
+    }
+  };
+
+  const handleVisibility = () => {
+    if (document.visibilityState === 'visible' && (!ws || ws.readyState !== WebSocket.OPEN)) {
+      retryDelayMs = 800;
+      scheduleReconnect(true);
+    }
+  };
+
+  window.addEventListener('online', handleOnline);
+  document.addEventListener('visibilitychange', handleVisibility);
   connect();
 
   return () => {
     closed = true;
+    window.removeEventListener('online', handleOnline);
+    document.removeEventListener('visibilitychange', handleVisibility);
     if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (pingTimer) clearInterval(pingTimer);
+    if (activeSharedPriceWs === ws) activeSharedPriceWs = null;
     if (ws) {
       try {
         ws.close();
