@@ -1595,11 +1595,62 @@ export interface PriceStreamHandlers {
   onStatusChange?: (connected: boolean) => void;
 }
 
+export interface ManualPairLiveCoinTick {
+  symbol: string;
+  price: number;
+  change24hPct: number;
+  pctLive1m: number;
+  bestBid: number;
+  bestAsk: number;
+  spreadPct: number;
+  bidDepthUsdt: number;
+  askDepthUsdt: number;
+  buyPressurePct: number;
+  sellPressurePct: number;
+}
+
+export interface ManualPairLivePayload {
+  coinA: ManualPairLiveCoinTick;
+  coinB: ManualPairLiveCoinTick;
+  ts: number;
+}
+
 let activeSharedPriceWs: WebSocket | null = null;
 let latestSpotSubscription: { symbol: string; filterOpen: boolean } = {
   symbol: 'BTC',
   filterOpen: false
 };
+let latestManualSubscription: { coinA: string; coinB: string } | null = null;
+const manualPairLiveListeners = new Set<(payload: ManualPairLivePayload) => void>();
+
+export function subscribeManualPairLiveStream(
+  coinA: string,
+  coinB: string,
+  listener: (payload: ManualPairLivePayload) => void
+): () => void {
+  const cA = String(coinA || 'MNT').toUpperCase().replace(/\/USDT$/i, '').trim() || 'MNT';
+  const cB = String(coinB || 'PEPE').toUpperCase().replace(/\/USDT$/i, '').trim() || 'PEPE';
+  latestManualSubscription = { coinA: cA, coinB: cB };
+  manualPairLiveListeners.add(listener);
+
+  if (activeSharedPriceWs && activeSharedPriceWs.readyState === WebSocket.OPEN) {
+    try {
+      activeSharedPriceWs.send(
+        JSON.stringify({
+          type: 'subscribe_manual_pair',
+          coinA: cA,
+          coinB: cB
+        })
+      );
+    } catch {
+      // ignore during reconnect
+    }
+  }
+
+  return () => {
+    manualPairLiveListeners.delete(listener);
+  };
+}
 
 export function subscribeSpotLiveStream(symbol: string, filterOpen = false): void {
   const cleanSym =
@@ -1715,6 +1766,15 @@ export function subscribeToPricesWebSocket(handlers: PriceStreamHandlers): () =>
             filterOpen: latestSpotSubscription.filterOpen
           })
         );
+        if (latestManualSubscription) {
+          ws?.send(
+            JSON.stringify({
+              type: 'subscribe_manual_pair',
+              coinA: latestManualSubscription.coinA,
+              coinB: latestManualSubscription.coinB
+            })
+          );
+        }
       } catch {
         // ignore initial subscribe send failure
       }
@@ -1733,7 +1793,7 @@ export function subscribeToPricesWebSocket(handlers: PriceStreamHandlers): () =>
     ws.onmessage = ev => {
       try {
         const msg = JSON.parse(String(ev.data)) as {
-          type?: 'snapshot' | 'tick' | 'spot_live' | 'spot_batch' | 'pong';
+          type?: 'snapshot' | 'tick' | 'spot_live' | 'spot_batch' | 'manual_live' | 'pong';
           coins?: BackendPublicCoin[];
           coin?: BackendPublicCoin;
           activeExchange?: 'BYBIT' | 'OKX' | 'BINANCE';
@@ -1752,8 +1812,25 @@ export function subscribeToPricesWebSocket(handlers: PriceStreamHandlers): () =>
           bestAsk?: number;
           ts?: number;
           items?: Array<[string, number, number]>;
+          coinA?: ManualPairLiveCoinTick;
+          coinB?: ManualPairLiveCoinTick;
         };
         if (msg.type === 'pong') return;
+        if (msg.type === 'manual_live' && msg.coinA && msg.coinB) {
+          const payload: ManualPairLivePayload = {
+            coinA: msg.coinA,
+            coinB: msg.coinB,
+            ts: Number(msg.ts || Date.now())
+          };
+          for (const cb of manualPairLiveListeners) {
+            try {
+              cb(payload);
+            } catch {
+              // ignore listener error
+            }
+          }
+          return;
+        }
         if (msg.type === 'spot_live' && msg.symbol && typeof msg.price === 'number' && msg.price > 0) {
           handlers.onSpotLive?.({
             symbol: msg.symbol,

@@ -161,3 +161,19 @@
   transition-duration: 0ms !important;
 }
 
+@keyframes salomaMarqueeLoop {
+  0% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.saloma-marquee-track {
+  display: inline-flex;
+  width: max-content;
+  white-space: nowrap;
+  will-change: transform;
+  animation: salomaMarqueeLoop 18s linear infinite !important;
+}
