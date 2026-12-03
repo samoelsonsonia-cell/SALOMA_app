@@ -93,6 +93,12 @@ export interface ManualExchangeHistoryEntry {
   pnlAr: number;
   pnlPct: number;
   note: string;
+  clickTimeStr?: string;
+  actionLabel?: string;
+  clickPrice?: number;
+  livePctAtClick?: number;
+  clickStatus?: 'EN_COURS' | 'OK' | 'ECHEC';
+  statusText?: string;
 }
 
 interface PersistedManualExchangeState {
@@ -265,6 +271,8 @@ export function useManualTradeExchange(params: {
 
   const priceRingARef = useRef<Array<{ ts: number; price: number }>>([]);
   const priceRingBRef = useRef<Array<{ ts: number; price: number }>>([]);
+  const ref60sPriceARef = useRef<number>(0);
+  const ref60sPriceBRef = useRef<number>(0);
   const prevTickPriceARef = useRef<number>(0);
   const prevTickPriceBRef = useRef<number>(0);
   const momentumBiasARef = useRef<number>(0);
@@ -338,6 +346,7 @@ export function useManualTradeExchange(params: {
 
   useEffect(() => {
     priceRingARef.current = [];
+    ref60sPriceARef.current = 0;
     prevTickPriceARef.current = 0;
     momentumBiasARef.current = 0;
     setLiveTickA(null);
@@ -349,6 +358,7 @@ export function useManualTradeExchange(params: {
 
   useEffect(() => {
     priceRingBRef.current = [];
+    ref60sPriceBRef.current = 0;
     prevTickPriceBRef.current = 0;
     momentumBiasBRef.current = 0;
     setLiveTickB(null);
@@ -563,9 +573,14 @@ export function useManualTradeExchange(params: {
       const now = Date.now();
       if (tickA && tickA.symbol === coinA && tickA.price > 0) {
         const local1m = computeFallback1mPct(priceRingARef.current, tickA.price, now);
+        if (typeof tickA.pctLive1m === 'number' && Number.isFinite(tickA.pctLive1m) && Math.abs(tickA.pctLive1m) > 1e-7) {
+          ref60sPriceARef.current = tickA.price / (1 + tickA.pctLive1m / 100);
+        }
         const pctLive1m =
           typeof tickA.pctLive1m === 'number' && Number.isFinite(tickA.pctLive1m) && Math.abs(tickA.pctLive1m) > 1e-7
             ? Number(tickA.pctLive1m.toFixed(4))
+            : ref60sPriceARef.current > 0
+            ? Number((((tickA.price - ref60sPriceARef.current) / ref60sPriceARef.current) * 100).toFixed(4))
             : local1m;
         const barsA = computeLiveTickBars(
           prevTickPriceARef,
@@ -587,9 +602,14 @@ export function useManualTradeExchange(params: {
       }
       if (tickB && tickB.symbol === coinB && tickB.price > 0) {
         const local1m = computeFallback1mPct(priceRingBRef.current, tickB.price, now);
+        if (typeof tickB.pctLive1m === 'number' && Number.isFinite(tickB.pctLive1m) && Math.abs(tickB.pctLive1m) > 1e-7) {
+          ref60sPriceBRef.current = tickB.price / (1 + tickB.pctLive1m / 100);
+        }
         const pctLive1m =
           typeof tickB.pctLive1m === 'number' && Number.isFinite(tickB.pctLive1m) && Math.abs(tickB.pctLive1m) > 1e-7
             ? Number(tickB.pctLive1m.toFixed(4))
+            : ref60sPriceBRef.current > 0
+            ? Number((((tickB.price - ref60sPriceBRef.current) / ref60sPriceBRef.current) * 100).toFixed(4))
             : local1m;
         const barsB = computeLiveTickBars(
           prevTickPriceBRef,
@@ -851,47 +871,143 @@ export function useManualTradeExchange(params: {
     ? liveTickB?.bestBid || coinBSnapshot?.orderbook?.bestBid || liveTickB?.price || coinBSnapshot?.price || 0
     : liveTickA?.bestBid || coinASnapshot?.orderbook?.bestBid || liveTickA?.price || coinASnapshot?.price || 0;
 
+  const isPriceStaleA = useMemo(() => {
+    if (lastPriceChangeAtA > 0 && nowFreshnessMs - lastPriceChangeAtA < 2000) return false;
+    const lastFreshAtA = Math.max(lastTickAtA, lastPriceChangeAtA);
+    return lastFreshAtA > 0
+      ? nowFreshnessMs - lastFreshAtA > 500
+      : nowFreshnessMs - streamStartAtARef.current > 1200;
+  }, [lastPriceChangeAtA, lastTickAtA, nowFreshnessMs]);
+
+  const isPriceStaleB = useMemo(() => {
+    if (lastPriceChangeAtB > 0 && nowFreshnessMs - lastPriceChangeAtB < 2000) return false;
+    const lastFreshAtB = Math.max(lastTickAtB, lastPriceChangeAtB);
+    return lastFreshAtB > 0
+      ? nowFreshnessMs - lastFreshAtB > 500
+      : nowFreshnessMs - streamStartAtBRef.current > 1200;
+  }, [lastPriceChangeAtB, lastTickAtB, nowFreshnessMs]);
+
+  const recordImmediateClickHistory = useCallback((entry: ManualExchangeHistoryEntry) => {
+    setHistory(prev => [entry, ...prev].slice(0, 120));
+  }, []);
+
+  const updateClickHistoryEntry = useCallback(
+    (id: string, patch: Partial<ManualExchangeHistoryEntry>) => {
+      setHistory(prev => prev.map(item => (item.id === id ? { ...item, ...patch } : item)));
+    },
+    []
+  );
+
+  const formatFailReason = useCallback((rawMsg: string): string => {
+    if (/prix vieux|stale/i.test(rawMsg)) return 'ÉCHEC - Prix vieux';
+    if (/ÉCHEC VITESSE|TROP LENT|\+0\.2s|0\.2s|timeout/i.test(rawMsg)) return 'ÉCHEC - +0.2s';
+    return `ÉCHEC - ${rawMsg}`;
+  }, []);
+
   // 1) BUY Coin A — MODE FORCE 0.2s MARKET (PRÉ-CHARGÉ AVANT CLIC, PRIX BLOQUÉ)
   const executeBuyCoinA = useCallback(async () => {
     const clickPerf = performance.now();
     const clickWallMs = Date.now();
-    if (!sessionToken || submittingAction) return;
+    if (submittingAction) return;
+
+    const clickTimeExact = formatClockWithCentis(clickWallMs);
+    const { dateStr, timeStr } = formatDateTimeFr(clickWallMs);
+    const lockedPrice = lockedAskA;
+    const livePctAtClick = liveTickA?.pctLive1m ?? 0;
+    const estAmt = exactFiveDollarMode
+      ? 5.0
+      : investUsdt >= 4.95 && bybitUsdtBalance >= 5.0
+      ? Math.max(5.0, investUsdt)
+      : investUsdt;
+    const estQty = lockedPrice > 0 ? Number((estAmt / lockedPrice).toFixed(8)) : 0;
+    const clickEntryId = `m-buya-${clickWallMs}-${Math.random().toString(36).slice(2, 6)}`;
+
+    // CHAQUE CLIC = 1 LIGNE DANS L'HISTORIQUE IMMÉDIATEMENT
+    recordImmediateClickHistory({
+      id: clickEntryId,
+      timestamp: clickWallMs,
+      dateStr,
+      timeStr,
+      clickTimeStr: clickTimeExact,
+      actionLabel: `BUY ${coinA}`,
+      clickPrice: roundPriceSmart(lockedPrice),
+      livePctAtClick,
+      clickStatus: 'EN_COURS',
+      statusText: 'ENVOI...',
+      step: 'ALLER_BUY_A',
+      coinA,
+      coinB,
+      priceA: roundPriceSmart(lockedPrice),
+      priceB: roundPriceSmart(liveTickB?.price || coinBSnapshot?.price || 0),
+      qty: estQty,
+      amountUsdt: Number(estAmt.toFixed(4)),
+      usdtSpent: Number(estAmt.toFixed(4)),
+      pnlUsd: 0,
+      pnlAr: 0,
+      pnlPct: 0,
+      note: `Heure exacte : ${clickTimeExact} | BUY ${coinA} | Prix ${formatPriceSmart(lockedPrice)} | Qté ${estQty}`
+    });
+
     setActionError(null);
     setStatusMessage(null);
     setLastSpeedProof(null);
     setSpeedStopped(false);
     setPendingAbChoice(false);
 
-    if (!coinA || coinA === coinB || !bybitConnected || bybitUsdtBalance < MIN_SPOT_USDT) {
-      const msg = !bybitConnected
+    if (!sessionToken || !coinA || coinA === coinB || !bybitConnected || bybitUsdtBalance < MIN_SPOT_USDT) {
+      const msg = !sessionToken
+        ? 'Session expirée.'
+        : !bybitConnected
         ? 'Bybit API déconnecté.'
         : bybitUsdtBalance < MIN_SPOT_USDT
         ? `Solde insuffisant (${bybitUsdtBalance.toFixed(2)} < 5.00 USDT).`
         : 'Paire invalide.';
+      const failText = formatFailReason(msg);
+      updateClickHistoryEntry(clickEntryId, {
+        clickStatus: 'ECHEC',
+        statusText: failText,
+        note: `${failText} · BUY ${coinA}`
+      });
       setActionError(msg);
       return;
     }
 
-    const orderAmountUsdt = exactFiveDollarMode
-      ? 5.0
-      : investUsdt >= 4.95 && bybitUsdtBalance >= 5.0
-      ? Math.max(5.0, investUsdt)
-      : investUsdt;
+    if (isPriceStaleA || lockedPrice <= 0) {
+      const failText = 'ÉCHEC - Prix vieux';
+      updateClickHistoryEntry(clickEntryId, {
+        clickStatus: 'ECHEC',
+        statusText: failText,
+        note: `${failText} · BUY ${coinA}`
+      });
+      setActionError('PRIX VIEUX - NE CLIQUE PAS');
+      return;
+    }
 
-    if (orderAmountUsdt < MIN_SPOT_USDT) {
-      setActionError(`Min 5.00 USDT requis.`);
+    if (estAmt < MIN_SPOT_USDT) {
+      const msg = 'Min 5.00 USDT requis.';
+      const failText = formatFailReason(msg);
+      updateClickHistoryEntry(clickEntryId, {
+        clickStatus: 'ECHEC',
+        statusText: failText,
+        note: `${failText} · BUY ${coinA}`
+      });
+      setActionError(msg);
       return;
     }
 
     if (performance.now() - clickPerf > 200) {
       const err = 'ÉCHEC VITESSE, J\'ANNULE';
+      updateClickHistoryEntry(clickEntryId, {
+        clickStatus: 'ECHEC',
+        statusText: 'ÉCHEC - +0.2s',
+        note: `ÉCHEC - +0.2s · BUY ${coinA}`
+      });
       setActionError(err);
       setLastSpeedProof(err);
       setSpeedStopped(true);
       return;
     }
 
-    const lockedPrice = lockedAskA;
     const syncedClickMs =
       serverClockOffsetRef.current !== null
         ? Math.round(clickWallMs + serverClockOffsetRef.current)
@@ -917,7 +1033,7 @@ export function useManualTradeExchange(params: {
         timeoutMs: 6000,
         body: {
           coinA,
-          amountUsdt: Number(orderAmountUsdt.toFixed(2)),
+          amountUsdt: Number(estAmt.toFixed(2)),
           lockedPrice,
           syncedClickMs,
           executionMode: 'SPOT_ONLY',
@@ -929,6 +1045,12 @@ export function useManualTradeExchange(params: {
 
       if (!res?.ok) {
         const msg = res?.error || 'ÉCHEC VITESSE, J\'ANNULE';
+        const failText = formatFailReason(msg);
+        updateClickHistoryEntry(clickEntryId, {
+          clickStatus: 'ECHEC',
+          statusText: failText,
+          note: `${failText} · BUY ${coinA} @ $${formatPriceSmart(lockedPrice)}`
+        });
         setActionError(msg);
         setLastSpeedProof(msg);
         if (/ÉCHEC VITESSE|TROP LENT/i.test(msg)) setSpeedStopped(true);
@@ -945,7 +1067,6 @@ export function useManualTradeExchange(params: {
         : `CLIC ${clickStr} -> BYBIT ${bybitStr} = ${secStr}s - TROP LENT, JE M'ARRÊTE`;
 
       const now = Date.now();
-      const { dateStr, timeStr } = formatDateTimeFr(now);
       const exactPriceA = roundPriceSmart(res.entryPrice || lockedPrice);
       const exactQty8 = Number(
         (res.qty > 0 ? res.qty : exactPriceA > 0 ? res.amountUsdt / exactPriceA : 0).toFixed(8)
@@ -966,27 +1087,16 @@ export function useManualTradeExchange(params: {
       setBybitUsdtBalance(res.usdtBalance);
       setBybitCapitalAr(res.capitalAr);
 
-      setHistory(prev => [
-        {
-          id: `m-buya-${now}`,
-          timestamp: now,
-          dateStr,
-          timeStr,
-          step: 'ALLER_BUY_A',
-          coinA: res.coinA,
-          coinB,
-          priceA: exactPriceA,
-          priceB: roundPriceSmart(liveTickB?.price || coinBSnapshot?.price || 0),
-          qty: exactQty8,
-          amountUsdt: res.amountUsdt,
-          usdtSpent: res.amountUsdt,
-          pnlUsd: 0,
-          pnlAr: 0,
-          pnlPct: 0,
-          note: `${proof} · MARKET BUY ${res.coinA} @ $${formatPriceSmart(exactPriceA)}`
-        },
-        ...prev
-      ]);
+      updateClickHistoryEntry(clickEntryId, {
+        clickStatus: speedOk ? 'OK' : 'ECHEC',
+        statusText: speedOk ? 'OK' : 'ÉCHEC - +0.2s',
+        clickPrice: exactPriceA,
+        priceA: exactPriceA,
+        qty: exactQty8,
+        amountUsdt: res.amountUsdt,
+        usdtSpent: res.amountUsdt,
+        note: `${proof} · MARKET BUY ${res.coinA} @ $${formatPriceSmart(exactPriceA)}`
+      });
 
       setLastSpeedProof(proof);
       if (!speedOk) {
@@ -998,6 +1108,12 @@ export function useManualTradeExchange(params: {
       onNotify?.(proof);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'ÉCHEC VITESSE, J\'ANNULE';
+      const failText = formatFailReason(msg);
+      updateClickHistoryEntry(clickEntryId, {
+        clickStatus: 'ECHEC',
+        statusText: failText,
+        note: `${failText} · BUY ${coinA}`
+      });
       setActionError(msg);
       setLastSpeedProof(msg);
       if (/ÉCHEC VITESSE|TROP LENT/i.test(msg)) setSpeedStopped(true);
@@ -1014,8 +1130,13 @@ export function useManualTradeExchange(params: {
     exactFiveDollarMode,
     investUsdt,
     lockedAskA,
+    liveTickA,
     liveTickB,
     coinBSnapshot,
+    isPriceStaleA,
+    recordImmediateClickHistory,
+    updateClickHistoryEntry,
+    formatFailReason,
     onNotify
   ]);
 
@@ -1023,43 +1144,106 @@ export function useManualTradeExchange(params: {
   const executeBuyCoinB = useCallback(async () => {
     const clickPerf = performance.now();
     const clickWallMs = Date.now();
-    if (!sessionToken || submittingAction) return;
+    if (submittingAction) return;
+
+    const clickTimeExact = formatClockWithCentis(clickWallMs);
+    const { dateStr, timeStr } = formatDateTimeFr(clickWallMs);
+    const lockedPrice = lockedAskB;
+    const livePctAtClick = liveTickB?.pctLive1m ?? 0;
+    const estAmt = exactFiveDollarMode
+      ? 5.0
+      : investUsdt >= 4.95 && bybitUsdtBalance >= 5.0
+      ? Math.max(5.0, investUsdt)
+      : investUsdt;
+    const estQty = lockedPrice > 0 ? Number((estAmt / lockedPrice).toFixed(8)) : 0;
+    const clickEntryId = `m-buyb-${clickWallMs}-${Math.random().toString(36).slice(2, 6)}`;
+
+    // CHAQUE CLIC = 1 LIGNE DANS L'HISTORIQUE IMMÉDIATEMENT
+    recordImmediateClickHistory({
+      id: clickEntryId,
+      timestamp: clickWallMs,
+      dateStr,
+      timeStr,
+      clickTimeStr: clickTimeExact,
+      actionLabel: `BUY ${coinB}`,
+      clickPrice: roundPriceSmart(lockedPrice),
+      livePctAtClick,
+      clickStatus: 'EN_COURS',
+      statusText: 'ENVOI...',
+      step: 'ALLER_BUY_B',
+      coinA,
+      coinB,
+      priceA: roundPriceSmart(liveTickA?.price || coinASnapshot?.price || 0),
+      priceB: roundPriceSmart(lockedPrice),
+      qty: estQty,
+      amountUsdt: Number(estAmt.toFixed(4)),
+      usdtSpent: Number(estAmt.toFixed(4)),
+      pnlUsd: 0,
+      pnlAr: 0,
+      pnlPct: 0,
+      note: `Heure exacte : ${clickTimeExact} | BUY ${coinB} | Prix ${formatPriceSmart(lockedPrice)} | Qté ${estQty}`
+    });
+
     setActionError(null);
     setStatusMessage(null);
     setLastSpeedProof(null);
     setSpeedStopped(false);
     setPendingAbChoice(false);
 
-    if (!coinB || coinB === coinA || !bybitConnected || bybitUsdtBalance < MIN_SPOT_USDT) {
-      const msg = !bybitConnected
+    if (!sessionToken || !coinB || coinB === coinA || !bybitConnected || bybitUsdtBalance < MIN_SPOT_USDT) {
+      const msg = !sessionToken
+        ? 'Session expirée.'
+        : !bybitConnected
         ? 'Bybit API déconnecté.'
         : bybitUsdtBalance < MIN_SPOT_USDT
         ? `Solde USDT insuffisant (${bybitUsdtBalance.toFixed(2)} < 5.00 USDT).`
         : 'Paire invalide.';
+      const failText = formatFailReason(msg);
+      updateClickHistoryEntry(clickEntryId, {
+        clickStatus: 'ECHEC',
+        statusText: failText,
+        note: `${failText} · BUY ${coinB}`
+      });
       setActionError(msg);
       return;
     }
 
-    const orderAmountUsdt = exactFiveDollarMode
-      ? 5.0
-      : investUsdt >= 4.95 && bybitUsdtBalance >= 5.0
-      ? Math.max(5.0, investUsdt)
-      : investUsdt;
+    if (isPriceStaleB || lockedPrice <= 0) {
+      const failText = 'ÉCHEC - Prix vieux';
+      updateClickHistoryEntry(clickEntryId, {
+        clickStatus: 'ECHEC',
+        statusText: failText,
+        note: `${failText} · BUY ${coinB}`
+      });
+      setActionError('PRIX VIEUX - NE CLIQUE PAS');
+      return;
+    }
 
-    if (orderAmountUsdt < MIN_SPOT_USDT) {
-      setActionError(`Min 5.00 USDT requis.`);
+    if (estAmt < MIN_SPOT_USDT) {
+      const msg = 'Min 5.00 USDT requis.';
+      const failText = formatFailReason(msg);
+      updateClickHistoryEntry(clickEntryId, {
+        clickStatus: 'ECHEC',
+        statusText: failText,
+        note: `${failText} · BUY ${coinB}`
+      });
+      setActionError(msg);
       return;
     }
 
     if (performance.now() - clickPerf > 200) {
       const err = 'ÉCHEC VITESSE, J\'ANNULE';
+      updateClickHistoryEntry(clickEntryId, {
+        clickStatus: 'ECHEC',
+        statusText: 'ÉCHEC - +0.2s',
+        note: `ÉCHEC - +0.2s · BUY ${coinB}`
+      });
       setActionError(err);
       setLastSpeedProof(err);
       setSpeedStopped(true);
       return;
     }
 
-    const lockedPrice = lockedAskB;
     const syncedClickMs =
       serverClockOffsetRef.current !== null
         ? Math.round(clickWallMs + serverClockOffsetRef.current)
@@ -1085,7 +1269,7 @@ export function useManualTradeExchange(params: {
         timeoutMs: 6000,
         body: {
           coinB,
-          amountUsdt: Number(orderAmountUsdt.toFixed(2)),
+          amountUsdt: Number(estAmt.toFixed(2)),
           lockedPrice,
           syncedClickMs,
           executionMode: 'SPOT_ONLY',
@@ -1097,6 +1281,12 @@ export function useManualTradeExchange(params: {
 
       if (!res?.ok) {
         const msg = res?.error || 'ÉCHEC VITESSE, J\'ANNULE';
+        const failText = formatFailReason(msg);
+        updateClickHistoryEntry(clickEntryId, {
+          clickStatus: 'ECHEC',
+          statusText: failText,
+          note: `${failText} · BUY ${coinB} @ $${formatPriceSmart(lockedPrice)}`
+        });
         setActionError(msg);
         setLastSpeedProof(msg);
         if (/ÉCHEC VITESSE|TROP LENT/i.test(msg)) setSpeedStopped(true);
@@ -1113,7 +1303,6 @@ export function useManualTradeExchange(params: {
         : `CLIC ${clickStr} -> BYBIT ${bybitStr} = ${secStr}s - TROP LENT, JE M'ARRÊTE`;
 
       const now = Date.now();
-      const { dateStr, timeStr } = formatDateTimeFr(now);
       const exactPriceB = roundPriceSmart(res.entryPrice || lockedPrice);
       const exactQty8 = Number(
         (res.qty > 0 ? res.qty : exactPriceB > 0 ? res.amountUsdt / exactPriceB : 0).toFixed(8)
@@ -1134,27 +1323,16 @@ export function useManualTradeExchange(params: {
       setBybitUsdtBalance(res.usdtBalance);
       setBybitCapitalAr(res.capitalAr);
 
-      setHistory(prev => [
-        {
-          id: `m-buyb-${now}`,
-          timestamp: now,
-          dateStr,
-          timeStr,
-          step: 'ALLER_BUY_B',
-          coinA,
-          coinB: res.coinB,
-          priceA: roundPriceSmart(liveTickA?.price || coinASnapshot?.price || 0),
-          priceB: exactPriceB,
-          qty: exactQty8,
-          amountUsdt: res.amountUsdt,
-          usdtSpent: res.amountUsdt,
-          pnlUsd: 0,
-          pnlAr: 0,
-          pnlPct: 0,
-          note: `${proof} · MARKET BUY ${res.coinB} @ $${formatPriceSmart(exactPriceB)}`
-        },
-        ...prev
-      ]);
+      updateClickHistoryEntry(clickEntryId, {
+        clickStatus: speedOk ? 'OK' : 'ECHEC',
+        statusText: speedOk ? 'OK' : 'ÉCHEC - +0.2s',
+        clickPrice: exactPriceB,
+        priceB: exactPriceB,
+        qty: exactQty8,
+        amountUsdt: res.amountUsdt,
+        usdtSpent: res.amountUsdt,
+        note: `${proof} · MARKET BUY ${res.coinB} @ $${formatPriceSmart(exactPriceB)}`
+      });
 
       setLastSpeedProof(proof);
       if (!speedOk) {
@@ -1166,6 +1344,12 @@ export function useManualTradeExchange(params: {
       onNotify?.(proof);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'ÉCHEC VITESSE, J\'ANNULE';
+      const failText = formatFailReason(msg);
+      updateClickHistoryEntry(clickEntryId, {
+        clickStatus: 'ECHEC',
+        statusText: failText,
+        note: `${failText} · BUY ${coinB}`
+      });
       setActionError(msg);
       setLastSpeedProof(msg);
       if (/ÉCHEC VITESSE|TROP LENT/i.test(msg)) setSpeedStopped(true);
@@ -1183,7 +1367,12 @@ export function useManualTradeExchange(params: {
     investUsdt,
     lockedAskB,
     liveTickA,
+    liveTickB,
     coinASnapshot,
+    isPriceStaleB,
+    recordImmediateClickHistory,
+    updateClickHistoryEntry,
+    formatFailReason,
     onNotify
   ]);
 
@@ -1192,29 +1381,83 @@ export function useManualTradeExchange(params: {
     async (_reason: 'MANUAL_RETOUR' | 'STOP_LOSS' = 'MANUAL_RETOUR', explicitLeg?: 'A' | 'B') => {
       const clickPerf = performance.now();
       const clickWallMs = Date.now();
-      if (!sessionToken || submittingAction) return;
+      if (submittingAction) return;
+
+      const clickTimeExact = formatClockWithCentis(clickWallMs);
+      const { dateStr, timeStr } = formatDateTimeFr(clickWallMs);
+      let chosenLeg: 'A' | 'B' | null = explicitLeg || null;
+      if (!chosenLeg) {
+        if (hasCoinA && !hasCoinB) chosenLeg = 'A';
+        else if (hasCoinB && !hasCoinA) chosenLeg = 'B';
+      }
+
+      const preLeg = chosenLeg || (hasCoinB ? 'B' : 'A');
+      const prePrice = preLeg === 'B' ? priceBEst : priceAEst;
+      const preQty =
+        preLeg === 'B'
+          ? coinBBalance > 0
+            ? coinBBalance
+            : holdingB?.qty || 0
+          : coinABalance > 0
+          ? coinABalance
+          : holdingA?.qty || 0;
+      const prePct = preLeg === 'B' ? liveTickB?.pctLive1m ?? 0 : liveTickA?.pctLive1m ?? 0;
+      const clickEntryId = `m-ret-${clickWallMs}-${Math.random().toString(36).slice(2, 6)}`;
+
+      // CHAQUE CLIC = 1 LIGNE DANS L'HISTORIQUE IMMÉDIATEMENT
+      recordImmediateClickHistory({
+        id: clickEntryId,
+        timestamp: clickWallMs,
+        dateStr,
+        timeStr,
+        clickTimeStr: clickTimeExact,
+        actionLabel: 'AB TO USDT',
+        clickPrice: roundPriceSmart(prePrice),
+        livePctAtClick: prePct,
+        clickStatus: 'EN_COURS',
+        statusText: hasCoinA && hasCoinB && !explicitLeg ? 'CHOIX A/B' : 'ENVOI...',
+        step: 'RETOUR_USDT',
+        coinA,
+        coinB,
+        priceA: roundPriceSmart(priceAEst),
+        priceB: roundPriceSmart(priceBEst),
+        qty: Number(preQty.toFixed(8)),
+        amountUsdt: Number((preQty * prePrice).toFixed(4)),
+        usdtSpent: Number((preQty * prePrice).toFixed(4)),
+        usdtReceived: 0,
+        pnlUsd: 0,
+        pnlAr: 0,
+        pnlPct: 0,
+        note: `Heure exacte : ${clickTimeExact} | AB TO USDT | Prix ${formatPriceSmart(prePrice)}`
+      });
+
       setActionError(null);
       setStatusMessage(null);
       setLastSpeedProof(null);
       setSpeedStopped(false);
 
-      let chosenLeg: 'A' | 'B' | null = explicitLeg || null;
-
       if (!chosenLeg) {
         if (hasCoinA && hasCoinB) {
           setPendingAbChoice(true);
           setStatusMessage(`CONVERTIR ${coinA} OU ${coinB} ?`);
+          updateClickHistoryEntry(clickEntryId, {
+            clickStatus: 'ECHEC',
+            statusText: `CHOIX ${coinA} OU ${coinB}`,
+            note: `Attente choix : CONVERTIR ${coinA} OU ${coinB} ?`
+          });
           return;
-        }
-        if (hasCoinA) {
-          chosenLeg = 'A';
-        } else if (hasCoinB) {
-          chosenLeg = 'B';
         }
       }
 
-      if (!chosenLeg) {
-        setActionError(`Aucun coin détenu.`);
+      if (!sessionToken || !chosenLeg) {
+        const msg = !sessionToken ? 'Session expirée.' : 'Aucun coin détenu.';
+        const failText = formatFailReason(msg);
+        updateClickHistoryEntry(clickEntryId, {
+          clickStatus: 'ECHEC',
+          statusText: failText,
+          note: `${failText} · AB TO USDT`
+        });
+        setActionError(msg);
         return;
       }
 
@@ -1247,12 +1490,36 @@ export function useManualTradeExchange(params: {
 
       if (!sellTarget || sellTarget.qty <= 0) {
         setPendingAbChoice(false);
-        setActionError(`Solde ${sellTarget.symbol} insuffisant.`);
+        const msg = `Solde ${sellTarget.symbol} insuffisant.`;
+        const failText = formatFailReason(msg);
+        updateClickHistoryEntry(clickEntryId, {
+          clickStatus: 'ECHEC',
+          statusText: failText,
+          note: `${failText} · AB TO USDT`
+        });
+        setActionError(msg);
+        return;
+      }
+
+      const staleLeg = chosenLeg === 'B' ? isPriceStaleB : isPriceStaleA;
+      if (staleLeg || sellTarget.lockedPrice <= 0) {
+        setPendingAbChoice(false);
+        updateClickHistoryEntry(clickEntryId, {
+          clickStatus: 'ECHEC',
+          statusText: 'ÉCHEC - Prix vieux',
+          note: `ÉCHEC - Prix vieux · AB TO USDT (${sellTarget.symbol})`
+        });
+        setActionError('PRIX VIEUX - NE CLIQUE PAS');
         return;
       }
 
       if (performance.now() - clickPerf > 200) {
         const err = 'ÉCHEC VITESSE, J\'ANNULE';
+        updateClickHistoryEntry(clickEntryId, {
+          clickStatus: 'ECHEC',
+          statusText: 'ÉCHEC - +0.2s',
+          note: `ÉCHEC - +0.2s · AB TO USDT (${sellTarget.symbol})`
+        });
         setActionError(err);
         setLastSpeedProof(err);
         setSpeedStopped(true);
@@ -1306,6 +1573,12 @@ export function useManualTradeExchange(params: {
 
         if (!res?.ok) {
           const msg = res?.error || 'ÉCHEC VITESSE, J\'ANNULE';
+          const failText = formatFailReason(msg);
+          updateClickHistoryEntry(clickEntryId, {
+            clickStatus: 'ECHEC',
+            statusText: failText,
+            note: `${failText} · AB TO USDT (${sellTarget.symbol})`
+          });
           setActionError(msg);
           setLastSpeedProof(msg);
           if (/ÉCHEC VITESSE|TROP LENT/i.test(msg)) setSpeedStopped(true);
@@ -1321,8 +1594,6 @@ export function useManualTradeExchange(params: {
           ? `CLIC ${clickStr} -> BYBIT ${bybitStr} = ${secStr}s - OK`
           : `CLIC ${clickStr} -> BYBIT ${bybitStr} = ${secStr}s - TROP LENT, JE M'ARRÊTE`;
 
-        const now = Date.now();
-        const { dateStr, timeStr } = formatDateTimeFr(now);
         const actualSoldSymbol = res.soldSymbol || sellTarget.symbol;
         const actualSoldQty = Number((res.soldQty && res.soldQty > 0 ? res.soldQty : sellTarget.qty).toFixed(8));
         const priceAVal = roundPriceSmart(
@@ -1362,29 +1633,22 @@ export function useManualTradeExchange(params: {
           setCoinBBalance(0);
         }
 
-        setHistory(prev => [
-          {
-            id: `m-ret-${now}`,
-            timestamp: now,
-            dateStr,
-            timeStr,
-            step: 'RETOUR_USDT',
-            coinA: sellTarget.coinA,
-            coinB: sellTarget.coinB,
-            priceA: priceAVal,
-            priceB: priceBVal,
-            qty: actualSoldQty,
-            amountUsdt: usdtReceived,
-            usdtSpent,
-            usdtReceived,
-            resultLabel,
-            pnlUsd: res.pnlUsd,
-            pnlAr: res.pnlAr,
-            pnlPct: res.pnlPct,
-            note: `${proof} · MARKET ${actualSoldSymbol} → USDT (${usdtReceived.toFixed(4)} USDT)`
-          },
-          ...prev
-        ]);
+        updateClickHistoryEntry(clickEntryId, {
+          clickStatus: speedOk ? 'OK' : 'ECHEC',
+          statusText: speedOk ? 'OK' : 'ÉCHEC - +0.2s',
+          clickPrice: roundPriceSmart(res.exitPrice || sellTarget.lockedPrice),
+          priceA: priceAVal,
+          priceB: priceBVal,
+          qty: actualSoldQty,
+          amountUsdt: usdtReceived,
+          usdtSpent,
+          usdtReceived,
+          resultLabel,
+          pnlUsd: res.pnlUsd,
+          pnlAr: res.pnlAr,
+          pnlPct: res.pnlPct,
+          note: `${proof} · MARKET ${actualSoldSymbol} → USDT (${usdtReceived.toFixed(4)} USDT)`
+        });
 
         setLastSpeedProof(proof);
         if (!speedOk) {
@@ -1396,6 +1660,12 @@ export function useManualTradeExchange(params: {
         onNotify?.(proof);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'ÉCHEC VITESSE, J\'ANNULE';
+        const failText = formatFailReason(msg);
+        updateClickHistoryEntry(clickEntryId, {
+          clickStatus: 'ECHEC',
+          statusText: failText,
+          note: `${failText} · AB TO USDT (${sellTarget.symbol})`
+        });
         setActionError(msg);
         setLastSpeedProof(msg);
         if (/ÉCHEC VITESSE|TROP LENT/i.test(msg)) setSpeedStopped(true);
@@ -1416,6 +1686,13 @@ export function useManualTradeExchange(params: {
       holdingB,
       priceAEst,
       priceBEst,
+      liveTickA,
+      liveTickB,
+      isPriceStaleA,
+      isPriceStaleB,
+      recordImmediateClickHistory,
+      updateClickHistoryEntry,
+      formatFailReason,
       onNotify
     ]
   );
@@ -1477,18 +1754,8 @@ export function useManualTradeExchange(params: {
     liveTickB,
     pctLive1mA: liveTickA?.pctLive1m ?? 0,
     pctLive1mB: liveTickB?.pctLive1m ?? 0,
-    isPriceStaleA:
-      lastPriceChangeAtA > 0 && nowFreshnessMs - lastPriceChangeAtA < 2000
-        ? false
-        : Math.max(lastTickAtA, lastPriceChangeAtA) > 0
-        ? nowFreshnessMs - Math.max(lastTickAtA, lastPriceChangeAtA) > 500
-        : nowFreshnessMs - streamStartAtARef.current > 1200,
-    isPriceStaleB:
-      lastPriceChangeAtB > 0 && nowFreshnessMs - lastPriceChangeAtB < 2000
-        ? false
-        : Math.max(lastTickAtB, lastPriceChangeAtB) > 0
-        ? nowFreshnessMs - Math.max(lastTickAtB, lastPriceChangeAtB) > 500
-        : nowFreshnessMs - streamStartAtBRef.current > 1200,
+    isPriceStaleA,
+    isPriceStaleB,
     marketLoading,
     preparedReady,
     lockedAskA,

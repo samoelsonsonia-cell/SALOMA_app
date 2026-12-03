@@ -524,22 +524,22 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
   };
 
   const renderLive1mRow = (sym: string, price: number, pct: number, isStale: boolean) => {
-    if (isStale) {
-      return (
-        <div className="px-1.5 py-0.5 rounded bg-rose-600/35 border border-rose-500 text-rose-100 text-[9px] font-mono-num font-black text-center leading-tight">
-          PRIX VIEUX - NE CLIQUE PAS
-        </div>
-      );
-    }
     const isPos = pct >= 0;
     return (
-      <div
-        className={`text-[9px] font-mono-num font-black leading-tight truncate ${
-          isPos ? 'text-emerald-300' : 'text-rose-300'
-        }`}
-      >
-        {sym} {formatPrice6(price)} {pct > 0 ? '+' : ''}
-        {formatPctLive(pct)}% vs USDT - LIVE 0.1s
+      <div className="space-y-0.5">
+        <div
+          className={`text-[9px] font-mono-num font-black leading-tight truncate ${
+            isPos ? 'text-emerald-300' : 'text-rose-300'
+          }`}
+        >
+          {sym} {formatPrice6(price)} {pct > 0 ? '+' : ''}
+          {formatPctLive(pct)}% vs USDT - LIVE
+        </div>
+        {isStale && (
+          <div className="px-1.5 py-0.5 rounded bg-rose-600/35 border border-rose-500 text-rose-100 text-[9px] font-mono-num font-black text-center leading-tight">
+            PRIX VIEUX - NE CLIQUE PAS
+          </div>
+        )}
       </div>
     );
   };
@@ -1131,45 +1131,72 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
             {history.map(item => {
               const isSl = item.step === 'STOP_LOSS';
               const isRetour = item.step === 'RETOUR_USDT' || isSl;
+              const isFailed = item.clickStatus === 'ECHEC';
+              const isPending = item.clickStatus === 'EN_COURS';
               const isGained = item.resultLabel === 'Nahazo USDT Nitombo' || item.pnlUsd > 0;
               const isLost = item.resultLabel === 'Nahazo USDT Nihena' || item.pnlUsd < 0;
+
+              const actionLabel =
+                item.actionLabel ||
+                (isSl
+                  ? 'STOP LOSS -2%'
+                  : item.step === 'RETOUR_USDT'
+                  ? 'AB TO USDT'
+                  : item.step === 'ALLER_BUY_B'
+                  ? `BUY ${item.coinB}`
+                  : item.step === 'ALLER_A_TO_B'
+                  ? 'ÉCHANGE A TO B'
+                  : `BUY ${item.coinA}`);
+              const clickTime = item.clickTimeStr || item.timeStr;
+              const displayPrice =
+                item.clickPrice && item.clickPrice > 0
+                  ? item.clickPrice
+                  : item.step === 'ALLER_BUY_B'
+                  ? item.priceB || item.priceA
+                  : item.step === 'RETOUR_USDT' || isSl
+                  ? (item.priceB > 0 ? item.priceB : item.priceA)
+                  : item.priceA || item.priceB;
+              const livePct = item.livePctAtClick ?? 0;
+              const livePctStr = `${livePct > 0 ? '+' : ''}${formatPctLive(livePct)}%`;
+              const summaryLine = isRetour
+                ? `Heure exacte : ${clickTime} | ${actionLabel} | Prix ${formatPrice6(displayPrice)} | % ${livePctStr}`
+                : `Heure exacte : ${clickTime} | ${actionLabel} | Prix ${formatPrice6(displayPrice)} | Qté ${formatQty8(item.qty)} | % ${livePctStr}`;
 
               return (
                 <div
                   key={item.id}
                   className={`p-2.5 rounded-xl bg-[#150D2E] border text-[10px] space-y-1.5 ${
-                    isSl
-                      ? 'border-rose-500/60'
+                    isFailed || isSl
+                      ? 'border-rose-500/70'
+                      : isPending
+                      ? 'border-amber-400/70'
                       : isRetour
                       ? 'border-emerald-500/40'
                       : 'border-purple-500/30'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono-num text-purple-300">
-                      {item.dateStr} · {item.timeStr}
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="font-mono-num font-black text-[10px] text-white leading-snug">
+                      {summaryLine}
                     </span>
                     <span
-                      className={`px-1.5 py-0.5 rounded font-black text-[9px] ${
-                        isSl
-                          ? 'bg-rose-500/25 text-rose-200 border border-rose-400/50'
-                          : isRetour
+                      className={`px-1.5 py-0.5 rounded font-black text-[9px] shrink-0 ${
+                        isFailed || isSl
+                          ? 'bg-rose-500/25 text-rose-200 border border-rose-400/60'
+                          : isPending
                           ? 'bg-amber-500/20 text-amber-200 border border-amber-400/50'
-                          : item.step === 'ALLER_BUY_B'
-                          ? 'bg-[#7C3AED]/35 text-purple-100 border border-purple-400/50'
                           : 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/50'
                       }`}
                     >
-                      {isSl
-                        ? 'STOP LOSS -2%'
-                        : item.step === 'RETOUR_USDT'
-                        ? 'AB TO USDT'
-                        : item.step === 'ALLER_BUY_B'
-                        ? `BUY ${item.coinB} (USDT)`
-                        : item.step === 'ALLER_A_TO_B'
-                        ? 'ÉCHANGE A TO B'
-                        : `BUY ${item.coinA}`}
+                      {item.statusText || (isSl ? 'STOP LOSS -2%' : 'OK')}
                     </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-[9px] font-mono-num text-purple-300">
+                    <span>
+                      {item.dateStr} · {clickTime}
+                    </span>
+                    <span>{actionLabel}</span>
                   </div>
 
                   <div className="grid grid-cols-2 gap-1.5 font-mono-num">
@@ -1193,7 +1220,7 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                   </div>
 
                   <div className="flex items-center justify-between gap-2 pt-1 border-t border-purple-500/20 font-mono-num">
-                    {isRetour ? (
+                    {isRetour && !isFailed && !isPending ? (
                       <>
                         <span
                           className={`font-black ${
@@ -1213,7 +1240,11 @@ export const ManualTradeExchangePanel: React.FC<ManualTradeExchangePanelProps> =
                         </span>
                       </>
                     ) : (
-                      <span className="text-purple-200 flex items-center gap-1">
+                      <span
+                        className={`flex items-center gap-1 ${
+                          isFailed ? 'text-rose-300 font-bold' : 'text-purple-200'
+                        }`}
+                      >
                         {item.step === 'ALLER_BUY_A' ? (
                           <TrendingUp className="w-3 h-3 text-emerald-400 shrink-0" />
                         ) : (
